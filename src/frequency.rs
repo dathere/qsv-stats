@@ -171,7 +171,8 @@ impl<T: Eq + Hash> Frequencies<T> {
         use std::collections::BinaryHeap;
 
         // Ties are broken by value *ascending* so the result matches
-        // `most_frequent()` / `par_frequent(false)` (count desc, value asc).
+        // `par_frequent(false)` (count desc, value asc). (`most_frequent()` sorts
+        // by count only, so its order among equal counts is unspecified.)
         // We achieve this by ranking each entry on `(count, Reverse(item))`:
         // a larger count wins, and on a count tie the lexicographically smaller
         // value wins (its `Reverse(item)` is larger).
