@@ -97,6 +97,9 @@ impl OnlineStats {
     }
 
     /// Initializes `OnlineStats` from a sample.
+    ///
+    /// Like [`Self::add`], NaN values and values whose `to_f64()` is `None`
+    /// are skipped.
     #[must_use]
     pub fn from_slice<T: ToPrimitive>(samples: &[T]) -> OnlineStats {
         samples
@@ -189,7 +192,8 @@ impl OnlineStats {
 
     /// Add a new sample.
     ///
-    /// NaN values are silently skipped to prevent corrupting the statistics.
+    /// NaN values, and values whose `to_f64()` is `None`, are silently skipped
+    /// to prevent corrupting the statistics.
     #[inline]
     pub fn add<T: ToPrimitive>(&mut self, sample: &T) {
         // to_f64() is Some for every primitive, so the fallback compiles away;

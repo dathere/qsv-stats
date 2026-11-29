@@ -338,11 +338,7 @@ where
 
     // Gini coefficient is only defined for non-negative distributions.
     // Since data is sorted, check the first (smallest) element.
-    // SAFETY: len > 1 guaranteed by checks above
-    let first_val = unsafe { data.get_unchecked(0) }
-        .0
-        .to_f64()
-        .unwrap_or(f64::NAN);
+    let first_val = data[0].0.to_f64().unwrap_or(f64::NAN);
     if first_val < 0.0 {
         core::hint::cold_path();
         return None;
