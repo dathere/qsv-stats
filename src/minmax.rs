@@ -39,9 +39,13 @@ pub struct MinMax<T> {
 /// `add`/`add_ref`/`add_bytes` use `unwrap_unchecked` on `last_value`/`min`/
 /// `max` when `len >= 2`, and `merge` takes `v.last_value` after checking only
 /// `v.min`. Both rely on: `len == 0` iff all four `Option`s are `None`
-/// (otherwise all are `Some`). Every state the code builds upholds this; a
-/// payload that doesn't would be UB from safe code, so it's an error here.
+/// (otherwise all are `Some`), and `ascending_pairs + descending_pairs <=
+/// len - 1` (so an overflow panic in `merge` can't leave a half-updated
+/// state). Every state the code builds upholds both; a payload that doesn't
+/// could reach UB from safe code, so it's an error here.
 #[derive(Deserialize)]
+// name-sensitive formats (e.g. RON) must see the name `MinMax` serializes as
+#[serde(rename = "MinMax")]
 struct MinMaxRepr<T> {
     len: u32,
     ascending_pairs: u32,
@@ -71,6 +75,14 @@ impl<T> TryFrom<MinMaxRepr<T>> for MinMax<T> {
             return Err(
                 "invalid MinMax: min/max/first_value/last_value must all be null iff len is 0",
             );
+        }
+        // add() counts at most one pair per sample after the first and merge()
+        // at most one boundary pair, so pairs <= len - 1 always holds. Enforcing
+        // it also keeps merge() from tearing: its pair sum can't overflow
+        // unless `self.len += v.len` (its first, all-or-nothing write) does.
+        let pairs = u64::from(r.ascending_pairs) + u64::from(r.descending_pairs);
+        if pairs > u64::from(r.len.saturating_sub(1)) {
+            return Err("invalid MinMax: ascending_pairs + descending_pairs must be <= len - 1");
         }
         Ok(MinMax {
             len: r.len,
@@ -820,6 +832,15 @@ mod test_serde {
         back.add(9.0); // fast path still works after a round-trip
         assert_eq!(back.max(), Some(&9.0));
 
+        // NaN comparisons count no pair, so pairs < len - 1 must be accepted
+        let mut nan = MinMax::new();
+        for v in [1.0f64, f64::NAN, 2.0, 3.0] {
+            nan.add(v);
+        }
+        let back = roundtrip(&nan);
+        assert_eq!(back.len(), 4);
+        assert_eq!(back.sortiness(), nan.sortiness());
+
         let mut bytes = MinMax::<Vec<u8>>::new();
         bytes.add_bytes(b"b");
         bytes.add_bytes(b"a");
@@ -876,6 +897,37 @@ mod test_serde {
                 len: 0,
                 ascending_pairs: 0,
                 descending_pairs: 0,
+                last_value: Some(1.0),
+                min: Some(1.0),
+                max: Some(1.0),
+                first_value: Some(1.0),
+            },
+            // empty with a huge pair count: merge's pair sum could overflow-panic
+            // after len/min/max were updated but before last_value was
+            Raw {
+                len: 0,
+                ascending_pairs: u32::MAX,
+                descending_pairs: 0,
+                last_value: None,
+                min: None,
+                max: None,
+                first_value: None,
+            },
+            // more pairs than adjacent samples
+            Raw {
+                len: 3,
+                ascending_pairs: 2,
+                descending_pairs: 1,
+                last_value: Some(1.0),
+                min: Some(1.0),
+                max: Some(3.0),
+                first_value: Some(3.0),
+            },
+            // pair sum that overflows u32 if added naively
+            Raw {
+                len: u32::MAX,
+                ascending_pairs: u32::MAX,
+                descending_pairs: u32::MAX,
                 last_value: Some(1.0),
                 min: Some(1.0),
                 max: Some(1.0),
