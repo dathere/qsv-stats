@@ -1311,13 +1311,44 @@ where
     )
 }
 
+/// True for a value that doesn't compare equal to itself (NaN for floats).
+/// Such values have no place in a total order: sorting them can panic
+/// ("does not correctly implement a total order") or scramble the result, so
+/// `Unsorted` skips them on input, as `OnlineStats` skips NaN. For total-order
+/// types (integers, `Vec<u8>`, ...) this folds to `false` at compile time.
+#[inline(always)]
+fn is_incomparable<T: PartialOrd>(v: &T) -> bool {
+    v.partial_cmp(v).is_none()
+}
+
+/// Remove NaN values appended at `start..`. Bulk paths append unfiltered
+/// (a `filter` stops the copy from vectorizing: ~9x slower) and scan the
+/// tail with a branch-free fold, so NaN-free input pays only the scan.
+#[inline]
+fn drop_incomparable_from<T: PartialOrd>(data: &mut Vec<Partial<T>>, start: usize) {
+    let any = data[start..]
+        .iter()
+        .fold(false, |acc, x| acc | is_incomparable(&x.0));
+    if any {
+        core::hint::cold_path();
+        // Only the new tail: a whole-vector `retain` would make streaming
+        // many small NaN-containing batches quadratic.
+        data.extract_if(start.., |x| is_incomparable(&x.0))
+            .for_each(drop);
+    }
+}
+
 /// A commutative data structure for lazily sorted sequences of data.
 ///
 /// The sort does not occur until statistics need to be computed.
 ///
 /// Note that this works on types that do not define a total ordering like
-/// `f32` and `f64`. When an ordering is not defined, an arbitrary order
-/// is returned.
+/// `f32` and `f64`: values that don't compare equal to themselves (NaN) are
+/// skipped by `add`, `add_bulk`, `push_ascending`, `extend` and `collect`, so
+/// `len()` counts only the values that were kept. For other `PartialOrd`
+/// types, the kept values must be mutually comparable, or sorting may panic.
+/// Deserialized data is not filtered, so a payload containing NaN may still
+/// panic when sorted.
 #[allow(clippy::unsafe_derive_deserialize)]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Unsorted<T> {
@@ -1348,9 +1379,14 @@ impl<T: PartialOrd + Send> Unsorted<T> {
     }
 
     /// Add a new element to the set.
+    ///
+    /// Values that don't compare equal to themselves (NaN) are skipped.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn add(&mut self, v: T) {
+        if is_incomparable(&v) {
+            return;
+        }
         self.sorted = false;
         self.data.push(Partial(v));
     }
@@ -1386,12 +1422,14 @@ impl<T: PartialOrd + Send> Unsorted<T> {
         self.sorted = true;
     }
 
-    /// Add multiple elements efficiently
+    /// Add multiple elements efficiently. NaN values are skipped, as in [`Self::add`].
     #[inline]
     pub fn add_bulk(&mut self, values: Vec<T>) {
         self.sorted = false;
+        let start = self.data.len();
         self.data.reserve(values.len());
         self.data.extend(values.into_iter().map(Partial));
+        drop_incomparable_from(&mut self.data, start);
     }
 
     /// Shrink capacity to fit current data
@@ -1410,9 +1448,13 @@ impl<T: PartialOrd + Send> Unsorted<T> {
         }
     }
 
-    /// Add a value assuming it's greater than all existing values
+    /// Add a value assuming it's greater than all existing values.
+    /// NaN values are skipped, as in [`Self::add`].
     #[inline]
     pub fn push_ascending(&mut self, value: T) {
+        if is_incomparable(&value) {
+            return;
+        }
         if let Some(last) = self.data.last() {
             debug_assert!(last.0 <= value, "Value must be >= than last element");
         }
@@ -1757,10 +1799,13 @@ impl<T: PartialOrd + Send> FromIterator<T> for Unsorted<T> {
 }
 
 impl<T: PartialOrd> Extend<T> for Unsorted<T> {
+    /// NaN values are skipped, as in [`Unsorted::add`].
     #[inline]
     fn extend<I: IntoIterator<Item = T>>(&mut self, it: I) {
         self.sorted = false;
+        let start = self.data.len();
         self.data.extend(it.into_iter().map(Partial));
+        drop_incomparable_from(&mut self.data, start);
     }
 }
 
@@ -3053,12 +3098,19 @@ mod test {
     }
 
     #[test]
-    fn atkinson_epsilon_one_rejects_nan() {
-        // NaN in the data must return None, not Some(NaN), for the fused
-        // (epsilon=1, no precalc) fast path.
+    fn atkinson_epsilon_one_skips_nan() {
+        // NaN is skipped on input, so the fused (epsilon=1, no precalc) fast
+        // path sees only [1, 2, 4, 5]. (Its per-element NaN rejection still
+        // guards deserialized data, which isn't filtered.)
         let mut unsorted = Unsorted::new();
         unsorted.extend(vec![1.0_f64, 2.0, f64::NAN, 4.0, 5.0]);
-        assert_eq!(unsorted.atkinson(1.0, None, None), None);
+        let mut clean = Unsorted::new();
+        clean.extend(vec![1.0_f64, 2.0, 4.0, 5.0]);
+        assert!(unsorted.atkinson(1.0, None, None).is_some());
+        assert_eq!(
+            unsorted.atkinson(1.0, None, None),
+            clean.atkinson(1.0, None, None)
+        );
     }
 
     #[test]
@@ -3163,12 +3215,100 @@ mod test {
 
     #[test]
     fn test_mode_with_nan() {
-        // NaN breaks the Ord contract via Partial<T>, so sort order is
-        // non-deterministic. We only verify the call doesn't panic —
-        // the exact mode value depends on where NaN lands after sorting.
+        // NaN is skipped on input, so the mode is deterministic.
         let mut unsorted: Unsorted<f64> = Unsorted::new();
         unsorted.extend(vec![1.0, f64::NAN, 2.0, 2.0, 3.0]);
-        let _result = unsorted.mode(); // must not panic
+        assert_eq!(unsorted.mode(), Some(2.0));
+        assert_eq!(unsorted.len(), 4);
+    }
+
+    #[test]
+    fn nan_is_skipped_on_every_input_path() {
+        let mut a = Unsorted::new();
+        a.add(f64::NAN);
+        a.add(1.0);
+        let mut b = Unsorted::new();
+        b.add_bulk(vec![f64::NAN, 1.0]);
+        let mut c = Unsorted::new();
+        c.extend([f64::NAN, 1.0]);
+        let d: Unsorted<f64> = [f64::NAN, 1.0].into_iter().collect();
+        let mut e = Unsorted::with_capacity(2);
+        e.push_ascending(f64::NAN);
+        e.push_ascending(1.0);
+        for u in [&a, &b, &c, &d, &e] {
+            assert_eq!(u.len(), 1);
+        }
+        // NaN after a value: the skip must come before push_ascending's
+        // debug_assert (which NaN would fail), and order must hold.
+        let mut f = Unsorted::with_capacity(3);
+        f.push_ascending(1.0);
+        f.push_ascending(f64::NAN);
+        f.push_ascending(2.0);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f.median(), Some(1.5));
+        // Streaming many small NaN-containing batches keeps the prefix intact.
+        let mut g = Unsorted::new();
+        for i in 0..1000 {
+            g.extend([f64::from(i), f64::NAN]);
+        }
+        assert_eq!(g.len(), 1000);
+        assert_eq!(g.median(), Some(499.5));
+        let mut all_nan: Unsorted<f64> = std::iter::repeat_n(f64::NAN, 50).collect();
+        assert!(all_nan.is_empty());
+        assert_eq!(all_nan.median(), None);
+        assert_eq!(median([f64::NAN, 2.0, 4.0].into_iter()), Some(3.0));
+    }
+
+    #[test]
+    fn nan_input_gives_nan_free_results_on_both_sort_paths() {
+        // Used to panic in the std sort ("does not correctly implement a
+        // total order") from about n = 100. Cover both sides of the
+        // sequential/parallel sort threshold.
+        for n in [100, PARALLEL_THRESHOLD * 2] {
+            let mut s = 88_172_645_463_325_252_u64;
+            let clean: Vec<f64> = (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 7;
+                    s ^= s << 17;
+                    (s % 1000) as f64 + 1.0
+                })
+                .collect();
+            // NaN first, every 7th in the middle, and last
+            let mut dirty = vec![f64::NAN];
+            for (i, v) in clean.iter().enumerate() {
+                dirty.push(*v);
+                if i % 7 == 0 {
+                    dirty.push(f64::NAN);
+                }
+            }
+            dirty.push(f64::NAN);
+
+            let mut want: Unsorted<f64> = clean.iter().copied().collect();
+            let mut got: Unsorted<f64> = dirty.into_iter().collect();
+            assert_eq!(got.len(), want.len(), "n={n}");
+            assert_eq!(got.median(), want.median(), "n={n}");
+            assert_eq!(got.quartiles(), want.quartiles(), "n={n}");
+            assert_eq!(got.mode(), want.mode(), "n={n}");
+            assert_eq!(got.mad(None), want.mad(None), "n={n}");
+            assert_eq!(
+                got.cardinality(false, 0),
+                want.cardinality(false, 0),
+                "n={n}"
+            );
+            assert_eq!(
+                got.custom_percentiles(&[5, 50, 95]),
+                want.custom_percentiles(&[5, 50, 95]),
+                "n={n}"
+            );
+            assert_eq!(got.gini(None), want.gini(None), "n={n}");
+            assert_eq!(got.kurtosis(None, None), want.kurtosis(None, None), "n={n}");
+            assert_eq!(
+                got.percentile_rank(500.0),
+                want.percentile_rank(500.0),
+                "n={n}"
+            );
+        }
     }
 
     #[test]
