@@ -1331,12 +1331,10 @@ fn drop_incomparable_from<T: PartialOrd>(data: &mut Vec<Partial<T>>, start: usiz
         .fold(false, |acc, x| acc | is_incomparable(&x.0));
     if any {
         core::hint::cold_path();
-        let mut i = 0;
-        data.retain(|x| {
-            let keep = i < start || !is_incomparable(&x.0);
-            i += 1;
-            keep
-        });
+        // Only the new tail: a whole-vector `retain` would make streaming
+        // many small NaN-containing batches quadratic.
+        data.extract_if(start.., |x| is_incomparable(&x.0))
+            .for_each(drop);
     }
 }
 
@@ -1347,8 +1345,10 @@ fn drop_incomparable_from<T: PartialOrd>(data: &mut Vec<Partial<T>>, start: usiz
 /// Note that this works on types that do not define a total ordering like
 /// `f32` and `f64`: values that don't compare equal to themselves (NaN) are
 /// skipped by `add`, `add_bulk`, `push_ascending`, `extend` and `collect`, so
-/// `len()` counts only the values that were kept. Deserialized data is not
-/// filtered, so a payload containing NaN may still panic when sorted.
+/// `len()` counts only the values that were kept. For other `PartialOrd`
+/// types, the kept values must be mutually comparable, or sorting may panic.
+/// Deserialized data is not filtered, so a payload containing NaN may still
+/// panic when sorted.
 #[allow(clippy::unsafe_derive_deserialize)]
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Unsorted<T> {
@@ -3238,6 +3238,21 @@ mod test {
         for u in [&a, &b, &c, &d, &e] {
             assert_eq!(u.len(), 1);
         }
+        // NaN after a value: the skip must come before push_ascending's
+        // debug_assert (which NaN would fail), and order must hold.
+        let mut f = Unsorted::with_capacity(3);
+        f.push_ascending(1.0);
+        f.push_ascending(f64::NAN);
+        f.push_ascending(2.0);
+        assert_eq!(f.len(), 2);
+        assert_eq!(f.median(), Some(1.5));
+        // Streaming many small NaN-containing batches keeps the prefix intact.
+        let mut g = Unsorted::new();
+        for i in 0..1000 {
+            g.extend([f64::from(i), f64::NAN]);
+        }
+        assert_eq!(g.len(), 1000);
+        assert_eq!(g.median(), Some(499.5));
         let mut all_nan: Unsorted<f64> = std::iter::repeat_n(f64::NAN, 50).collect();
         assert!(all_nan.is_empty());
         assert_eq!(all_nan.median(), None);

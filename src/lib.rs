@@ -32,9 +32,10 @@ pub use unsorted::{
 /// order: it can violate antisymmetry as well as transitivity, so ordering results
 /// are unspecified/inconsistent for such values.
 /// - `OnlineStats::add()` / `add_f64()` skip `NaN` inputs, so `OnlineStats` never sees `NaN`
-/// - `Unsorted<T>` skips `NaN` (any value not equal to itself) on input, so its sorts
-///   only see comparable values; deserialized `Unsorted` data is not filtered and may
-///   still panic when sorted if it contains `NaN`
+/// - `Unsorted<T>` skips values not equal to themselves (float `NaN`) on input. For
+///   floats that leaves a total order; for other `PartialOrd` types the kept values
+///   must be mutually comparable (e.g. not a coordinate-wise product order) or sorts
+///   may still panic. Deserialized `Unsorted` data is not filtered either.
 /// - `MinMax<T>` does NOT use `Partial<T>` or sorting; it relies on `PartialOrd`
 ///   comparisons and effectively ignores `NaN` values rather than panicking for this
 ///   reason
