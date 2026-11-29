@@ -346,8 +346,10 @@ where
     // Sorted, so first == last means every value is equal: perfect equality.
     // Checked exactly here because the float sums below need not cancel to
     // exactly 0 for a constant column (e.g. 0.1 repeated), leaving ~1e-15 noise.
-    // All zeros keeps the `sum == 0` -> undefined result.
-    if data[0].0 == data[len - 1].0 {
+    // All zeros keeps the `sum == 0` -> undefined result. Non-finite constants
+    // and invalid (<= 0) precalc sums fall through to the checks below.
+    if first_val.is_finite() && precalc_sum.is_none_or(|s| s > 0.0) && data[0].0 == data[len - 1].0
+    {
         core::hint::cold_path();
         return if first_val == 0.0 { None } else { Some(0.0) };
     }
@@ -2656,6 +2658,19 @@ mod test {
         // all zeros stays undefined (sum == 0)
         let mut zeros: Unsorted<f64> = std::iter::repeat_n(0.0, 10).collect();
         assert_eq!(zeros.gini(None), None);
+        // invalid precalc sums are still rejected for a constant column
+        let mut ones: Unsorted<f64> = vec![1.0, 1.0].into_iter().collect();
+        assert_eq!(ones.gini(Some(0.0)), None);
+        assert_eq!(ones.gini(Some(-1.0)), None);
+        // all +inf is not "perfect equality": keeps the undefined NaN result
+        let mut infs: Unsorted<f64> = vec![f64::INFINITY; 2].into_iter().collect();
+        assert!(infs.gini(None).unwrap().is_nan());
+    }
+
+    #[test]
+    fn kurtosis_constant_infinity_is_undefined() {
+        let mut infs: Unsorted<f64> = vec![f64::INFINITY; 4].into_iter().collect();
+        assert_eq!(infs.kurtosis(None, None), None);
     }
 
     #[test]
