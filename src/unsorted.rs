@@ -271,26 +271,27 @@ where
         core::hint::cold_path();
         return None;
     }
-    // SAFETY: median_on_sorted returns None only when data is empty or when
-    // to_f64() returns None. Emptiness is checked above with cold_path(),
-    // and to_f64() is treated as infallible for the supported numeric types
-    // throughout this module (see unwrap_unchecked usages below).
-    let median_obs =
-        precalc_median.unwrap_or_else(|| unsafe { median_on_sorted(data).unwrap_unchecked() });
+    // median_on_sorted is None only when a value has no f64 representation
+    // (data is non-empty here); MAD is undefined then too.
+    let median_obs = match precalc_median {
+        Some(m) => m,
+        None => median_on_sorted(data)?,
+    };
 
+    // Throughout this module, `to_f64().unwrap_or(f64::NAN)`: to_f64() is Some
+    // for every primitive, so the fallback compiles away in the hot loops; a
+    // value with no f64 representation yields NaN instead of UB.
     // Use adaptive parallel processing based on data size
     let mut abs_diff_vec: Vec<f64> = if data.len() < PARALLEL_THRESHOLD {
         // Sequential processing for small datasets
         // Iterator collect enables TrustedLen optimization, eliminating per-element bounds checks
         data.iter()
-            // SAFETY: to_f64() always returns Some for standard numeric types (f32/f64, i/u 8-64)
-            .map(|x| (median_obs - unsafe { x.to_f64().unwrap_unchecked() }).abs())
+            .map(|x| (median_obs - x.to_f64().unwrap_or(f64::NAN)).abs())
             .collect()
     } else {
         // Parallel processing for large datasets
         data.par_iter()
-            // SAFETY: to_f64() always returns Some for standard numeric types
-            .map(|x| (median_obs - unsafe { x.to_f64().unwrap_unchecked() }).abs())
+            .map(|x| (median_obs - x.to_f64().unwrap_or(f64::NAN)).abs())
             .collect()
     };
 
@@ -337,7 +338,10 @@ where
     // Gini coefficient is only defined for non-negative distributions.
     // Since data is sorted, check the first (smallest) element.
     // SAFETY: len > 1 guaranteed by checks above
-    let first_val = unsafe { data.get_unchecked(0).0.to_f64().unwrap_unchecked() };
+    let first_val = unsafe { data.get_unchecked(0) }
+        .0
+        .to_f64()
+        .unwrap_or(f64::NAN);
     if first_val < 0.0 {
         core::hint::cold_path();
         return None;
@@ -367,8 +371,7 @@ where
         let weighted_sum = if len < REDUCTION_PARALLEL_THRESHOLD {
             let mut weighted_sum = 0.0;
             for (i, x) in data.iter().enumerate() {
-                // SAFETY: to_f64() always returns Some for standard numeric types
-                let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                let val = x.0.to_f64().unwrap_or(f64::NAN);
                 weighted_sum = fp::mul_add((i + 1) as f64, val, weighted_sum);
             }
             weighted_sum
@@ -378,8 +381,7 @@ where
                 .fold(
                     || 0.0_f64,
                     |acc, (i, x)| {
-                        // SAFETY: to_f64() always returns Some for standard numeric types
-                        let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                        let val = x.0.to_f64().unwrap_or(f64::NAN);
                         fp::add(acc, fp::mul((i + 1) as f64, val))
                     },
                 )
@@ -391,8 +393,7 @@ where
         let mut sum = 0.0;
         let mut weighted_sum = 0.0;
         for (i, x) in data.iter().enumerate() {
-            // SAFETY: to_f64() always returns Some for standard numeric types (f32/f64, i/u 8-64)
-            let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+            let val = x.0.to_f64().unwrap_or(f64::NAN);
             sum = fp::add(sum, val);
             weighted_sum = fp::mul_add((i + 1) as f64, val, weighted_sum);
         }
@@ -404,8 +405,7 @@ where
             .fold(
                 || (0.0_f64, 0.0_f64),
                 |acc, (i, x)| {
-                    // SAFETY: to_f64() always returns Some for standard numeric types
-                    let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                    let val = x.0.to_f64().unwrap_or(f64::NAN);
                     (fp::add(acc.0, val), fp::mul_add((i + 1) as f64, val, acc.1))
                 },
             )
@@ -458,15 +458,13 @@ where
             // fp::add may reassociate, so this fold auto-vectorizes
             // (multi-accumulator SIMD) — a strict-FP `.sum()` would not.
             data.iter().fold(0.0_f64, |acc, x| {
-                // SAFETY: to_f64() always returns Some for standard numeric types (f32/f64, i/u 8-64)
-                fp::add(acc, unsafe { x.0.to_f64().unwrap_unchecked() })
+                fp::add(acc, x.0.to_f64().unwrap_or(f64::NAN))
             })
         } else {
             data.par_iter()
                 .fold(
                     || 0.0_f64,
-                    // SAFETY: to_f64() always returns Some for standard numeric types
-                    |acc, x| fp::add(acc, unsafe { x.0.to_f64().unwrap_unchecked() }),
+                    |acc, x| fp::add(acc, x.0.to_f64().unwrap_or(f64::NAN)),
                 )
                 .sum()
         };
@@ -489,8 +487,7 @@ where
         let fourth_power_sum = if len < REDUCTION_PARALLEL_THRESHOLD {
             let mut sum = 0.0;
             for x in data {
-                // SAFETY: to_f64() always returns Some for standard numeric types
-                let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                let val = x.0.to_f64().unwrap_or(f64::NAN);
                 let diff = fp::sub(val, mean);
                 let diff_sq = fp::mul(diff, diff);
                 sum = fp::mul_add(diff_sq, diff_sq, sum);
@@ -501,8 +498,7 @@ where
                 .fold(
                     || 0.0_f64,
                     |acc, x| {
-                        // SAFETY: to_f64() always returns Some for standard numeric types
-                        let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                        let val = x.0.to_f64().unwrap_or(f64::NAN);
                         let diff = fp::sub(val, mean);
                         let diff_sq = fp::mul(diff, diff);
                         fp::add(acc, fp::mul(diff_sq, diff_sq))
@@ -519,8 +515,7 @@ where
             let mut fourth_power_sum = 0.0;
 
             for x in data {
-                // SAFETY: to_f64() always returns Some for standard numeric types
-                let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                let val = x.0.to_f64().unwrap_or(f64::NAN);
                 let diff = fp::sub(val, mean);
                 let diff_sq = fp::mul(diff, diff);
                 variance_sum = fp::add(variance_sum, diff_sq);
@@ -534,8 +529,7 @@ where
                 .fold(
                     || (0.0_f64, 0.0_f64),
                     |acc, x| {
-                        // SAFETY: to_f64() always returns Some for standard numeric types
-                        let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                        let val = x.0.to_f64().unwrap_or(f64::NAN);
                         let diff = fp::sub(val, mean);
                         let diff_sq = fp::mul(diff, diff);
                         (
@@ -608,10 +602,13 @@ where
         Ok(idx) => {
             // Value found at idx — use partition_point (O(log n)) to find the upper bound
             // of equal values instead of a linear scan
-            let upper = data[idx + 1..].partition_point(|x| {
-                x.0.to_f64()
-                    .is_some_and(|v| v.total_cmp(&value_f64).is_le())
-            });
+            // `<=` (not total_cmp): must match the partial order the data was
+            // sorted by, or -0.0 / 0.0 runs make the predicate non-monotone.
+            // (std's binary_search currently returns the LAST equal element, so
+            // this scan finds nothing today, but which match it returns is
+            // unspecified.)
+            let upper =
+                data[idx + 1..].partition_point(|x| x.0.to_f64().is_some_and(|v| v <= value_f64));
             idx + 1 + upper
         }
         Err(idx) => idx, // Number of values less than value
@@ -663,8 +660,7 @@ where
             let mut ls = 0.0f64;
             let mut bad = false;
             for x in data {
-                // SAFETY: to_f64() always returns Some for standard numeric types
-                let v = unsafe { x.0.to_f64().unwrap_unchecked() };
+                let v = x.0.to_f64().unwrap_or(f64::NAN);
                 if v.is_nan() || v <= 0.0 {
                     bad = true;
                 } else {
@@ -678,8 +674,7 @@ where
                 .fold(
                     || (0.0f64, 0.0f64, false),
                     |(s, ls, bad), x| {
-                        // SAFETY: to_f64() always returns Some for standard numeric types
-                        let v = unsafe { x.0.to_f64().unwrap_unchecked() };
+                        let v = x.0.to_f64().unwrap_or(f64::NAN);
                         if v.is_nan() || v <= 0.0 {
                             (s, ls, true)
                         } else {
@@ -711,15 +706,13 @@ where
             // fp::add may reassociate, so this fold auto-vectorizes
             // (multi-accumulator SIMD) — a strict-FP `.sum()` would not.
             data.iter().fold(0.0_f64, |acc, x| {
-                // SAFETY: to_f64() always returns Some for standard numeric types (f32/f64, i/u 8-64)
-                fp::add(acc, unsafe { x.0.to_f64().unwrap_unchecked() })
+                fp::add(acc, x.0.to_f64().unwrap_or(f64::NAN))
             })
         } else {
             data.par_iter()
                 .fold(
                     || 0.0_f64,
-                    // SAFETY: to_f64() always returns Some for standard numeric types
-                    |acc, x| fp::add(acc, unsafe { x.0.to_f64().unwrap_unchecked() }),
+                    |acc, x| fp::add(acc, x.0.to_f64().unwrap_or(f64::NAN)),
                 )
                 .sum()
         };
@@ -742,8 +735,7 @@ where
         } else if len < PARALLEL_THRESHOLD {
             let mut sum = 0.0;
             for x in data {
-                // SAFETY: to_f64() always returns Some for standard numeric types
-                let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                let val = x.0.to_f64().unwrap_or(f64::NAN);
                 if val <= 0.0 {
                     // Geometric mean undefined for non-positive values
                     return None;
@@ -756,8 +748,7 @@ where
                 .fold(
                     || 0.0_f64,
                     |acc, x| {
-                        // SAFETY: to_f64() always returns Some for standard numeric types
-                        let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                        let val = x.0.to_f64().unwrap_or(f64::NAN);
                         if val <= 0.0 {
                             // NaN sentinel propagates through every later add
                             return f64::NAN;
@@ -786,8 +777,7 @@ where
     let sum_powered: f64 = if len < PARALLEL_THRESHOLD {
         let mut sum = 0.0;
         for x in data {
-            // SAFETY: to_f64() always returns Some for standard numeric types
-            let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+            let val = x.0.to_f64().unwrap_or(f64::NAN);
             if val < 0.0 {
                 // Negative values with non-integer exponent are undefined
                 return None;
@@ -801,8 +791,7 @@ where
             .fold(
                 || 0.0_f64,
                 |acc, x| {
-                    // SAFETY: to_f64() always returns Some for standard numeric types
-                    let val = unsafe { x.0.to_f64().unwrap_unchecked() };
+                    let val = x.0.to_f64().unwrap_or(f64::NAN);
                     if val < 0.0 {
                         // NaN sentinel propagates through every later add
                         return f64::NAN;
@@ -3194,6 +3183,41 @@ mod test {
         // Inf/Inf which is NaN, so the result is Some(NaN) — not a meaningful
         // Gini coefficient, but importantly does not panic
         assert!(g.unwrap().is_nan());
+    }
+
+    /// A legal `ToPrimitive` whose `to_f64` is `None` (the trait's default
+    /// when `to_i64`/`to_u64` are `None`). This used to be UB via
+    /// `unwrap_unchecked`; it must now give an undefined result.
+    #[derive(Clone, PartialEq, PartialOrd)]
+    struct NoF64(u8);
+    impl ToPrimitive for NoF64 {
+        fn to_i64(&self) -> Option<i64> {
+            None
+        }
+        fn to_u64(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn stats_on_values_without_f64_are_undefined_not_ub() {
+        let mut u: Unsorted<NoF64> = (0..8).map(NoF64).collect();
+        assert_eq!(u.mad(None), None);
+        assert!(u.mad(Some(1.0)).unwrap().is_nan());
+        assert!(u.gini(None).unwrap().is_nan());
+        assert!(u.kurtosis(None, None).unwrap().is_nan());
+        assert_eq!(u.atkinson(1.0, None, None), None);
+        assert!(u.atkinson(0.5, None, None).is_none_or(f64::is_nan));
+    }
+
+    #[test]
+    fn percentile_rank_counts_signed_zeros_as_equal() {
+        // -0.0 == 0.0 under the sort's partial order, so they may interleave;
+        // every one of them is <= -0.0. Pins behavior should std's
+        // binary_search stop returning the last equal element.
+        let mut u: Unsorted<f64> = vec![-0.0, 0.0, -0.0, 0.0, 1.0].into_iter().collect();
+        assert_eq!(u.percentile_rank(-0.0), Some(80.0));
+        assert_eq!(u.percentile_rank(0.0), Some(80.0));
     }
 
     #[test]

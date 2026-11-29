@@ -99,10 +99,9 @@ impl OnlineStats {
     /// Initializes `OnlineStats` from a sample.
     #[must_use]
     pub fn from_slice<T: ToPrimitive>(samples: &[T]) -> OnlineStats {
-        // safety: OnlineStats is only for numbers
         samples
             .iter()
-            .map(|n| unsafe { n.to_f64().unwrap_unchecked() })
+            .map(|n| n.to_f64().unwrap_or(f64::NAN))
             .collect()
     }
 
@@ -193,8 +192,9 @@ impl OnlineStats {
     /// NaN values are silently skipped to prevent corrupting the statistics.
     #[inline]
     pub fn add<T: ToPrimitive>(&mut self, sample: &T) {
-        // safety: we only add samples for numbers, so safe to unwrap
-        let sample = unsafe { sample.to_f64().unwrap_unchecked() };
+        // to_f64() is Some for every primitive, so the fallback compiles away;
+        // a value with no f64 representation becomes NaN and is skipped below.
+        let sample = sample.to_f64().unwrap_or(f64::NAN);
 
         if sample.is_nan() {
             return;
@@ -774,6 +774,27 @@ mod test {
         assert!(stats.mean().is_nan());
         assert!(stats.variance().is_nan());
         assert!(stats.stddev().is_nan());
+    }
+
+    #[test]
+    fn test_value_without_f64_is_skipped_not_ub() {
+        // to_f64() defaults to None when to_i64/to_u64 are None; this used to
+        // be UB via unwrap_unchecked. It now becomes NaN and is skipped.
+        struct NoF64;
+        impl num_traits::ToPrimitive for NoF64 {
+            fn to_i64(&self) -> Option<i64> {
+                None
+            }
+            fn to_u64(&self) -> Option<u64> {
+                None
+            }
+        }
+        let mut o = OnlineStats::new();
+        o.add(&NoF64);
+        o.add(&2.0);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o.mean(), 2.0);
+        assert_eq!(OnlineStats::from_slice(&[NoF64, NoF64]).len(), 0);
     }
 
     #[test]
