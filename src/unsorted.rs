@@ -1476,7 +1476,7 @@ impl<T: PartialOrd + PartialEq + Clone + Send + Sync> Unsorted<T> {
     ///
     /// `parallel_threshold` selects the counting strategy:
     /// - `0`: always sequential
-    /// - `1`: always parallel, regardless of length
+    /// - `1`: always parallel (for 2+ elements; lengths 0 and 1 return directly)
     /// - any other `n`: parallel only when `len > max(n, 10_240)`, so `2` (or any
     ///   value up to `10_240`) means "use the default threshold of `10_240`"
     ///
@@ -1760,11 +1760,10 @@ impl<T: PartialOrd + ToPrimitive + Send> Unsorted<T> {
     /// Returns the quartiles via selection on an index vector, without sorting
     /// or mutating the data (takes `&self`).
     ///
-    /// O(n) average time, but it allocates one `usize` index per element
-    /// (as much as a copy of `f64` data), and it doesn't cache anything. When
-    /// you'll compute other order statistics too, [`Self::quartiles`] is
-    /// usually faster, because its one cached sort is reused by median, MAD and
-    /// percentiles.
+    /// O(n) average time, but it allocates one `usize` index per element and
+    /// doesn't cache anything. When you'll compute other order statistics too,
+    /// [`Self::quartiles`] is usually faster, because its one cached sort is
+    /// reused by median and percentiles.
     #[inline]
     #[must_use]
     pub fn quartiles_zero_copy(&self) -> Option<(f64, f64, f64)> {
@@ -3248,6 +3247,10 @@ mod test {
         for v in [1.0, 2.0, 2.0] {
             s.push_ascending(v);
         }
+        assert!(
+            s.sorted,
+            "in-order pushes (incl. a duplicate) must keep the sort cache"
+        );
         assert_eq!(s.median(), Some(2.0));
     }
 
