@@ -271,16 +271,17 @@ where
         core::hint::cold_path();
         return None;
     }
-    // median_on_sorted is None only when a value has no f64 representation
-    // (data is non-empty here); MAD is undefined then too.
+    // median_on_sorted is None only when a middle value has no f64
+    // representation (data is non-empty here).
     let median_obs = match precalc_median {
         Some(m) => m,
         None => median_on_sorted(data)?,
     };
 
     // Throughout this module, `to_f64().unwrap_or(f64::NAN)`: to_f64() is Some
-    // for every primitive, so the fallback compiles away in the hot loops; a
-    // value with no f64 representation yields NaN instead of UB.
+    // for every primitive, so the fallback compiles away in the hot loops. A
+    // value with no f64 representation gives a safe but unspecified result
+    // (usually NaN or None) instead of UB.
     // Use adaptive parallel processing based on data size
     let mut abs_diff_vec: Vec<f64> = if data.len() < PARALLEL_THRESHOLD {
         // Sequential processing for small datasets
@@ -3187,7 +3188,8 @@ mod test {
 
     /// A legal `ToPrimitive` whose `to_f64` is `None` (the trait's default
     /// when `to_i64`/`to_u64` are `None`). This used to be UB via
-    /// `unwrap_unchecked`; it must now give an undefined result.
+    /// `unwrap_unchecked`; the result is now safe but unspecified (these
+    /// asserts pin today's values, they are not a contract).
     #[derive(Clone, PartialEq, PartialOrd)]
     struct NoF64(u8);
     impl ToPrimitive for NoF64 {
@@ -3200,7 +3202,7 @@ mod test {
     }
 
     #[test]
-    fn stats_on_values_without_f64_are_undefined_not_ub() {
+    fn stats_on_values_without_f64_are_safe() {
         let mut u: Unsorted<NoF64> = (0..8).map(NoF64).collect();
         assert_eq!(u.mad(None), None);
         assert!(u.mad(Some(1.0)).unwrap().is_nan());
