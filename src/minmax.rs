@@ -15,7 +15,11 @@ pub enum SortOrder {
 
 /// A commutative data structure for tracking minimum and maximum values
 /// and detecting sort order in a stream of data.
+///
+/// Deserialization rejects inconsistent states (`len == 0` must coincide
+/// with no min/max), which the `add` fast paths rely on.
 #[derive(Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(try_from = "MinMaxRepr<T>")]
 pub struct MinMax<T> {
     // Hot fields: accessed on every add() call, grouped on same cache line.
     // `last_value` is read+written on every call; keep it adjacent to `len`.
@@ -27,6 +31,69 @@ pub struct MinMax<T> {
     min: Option<T>,
     max: Option<T>,
     first_value: Option<T>,
+}
+
+/// Wire mirror of [`MinMax`] (same fields, same order, so the format is
+/// unchanged), validated before it becomes a `MinMax`.
+///
+/// `add`/`add_ref`/`add_bytes` use `unwrap_unchecked` on `last_value`/`min`/
+/// `max` when `len >= 2`, and `merge` takes `v.last_value` after checking only
+/// `v.min`. Both rely on: `len == 0` iff all four `Option`s are `None`
+/// (otherwise all are `Some`), and `ascending_pairs + descending_pairs <=
+/// len - 1` (so an overflow panic in `merge` can't leave a half-updated
+/// state). Every state the code builds upholds both; a payload that doesn't
+/// could reach UB from safe code, so it's an error here.
+#[derive(Deserialize)]
+// name-sensitive formats (e.g. RON) must see the name `MinMax` serializes as
+#[serde(rename = "MinMax")]
+struct MinMaxRepr<T> {
+    len: u32,
+    ascending_pairs: u32,
+    descending_pairs: u32,
+    last_value: Option<T>,
+    min: Option<T>,
+    max: Option<T>,
+    first_value: Option<T>,
+}
+
+impl<T> TryFrom<MinMaxRepr<T>> for MinMax<T> {
+    type Error = &'static str;
+
+    fn try_from(r: MinMaxRepr<T>) -> Result<Self, Self::Error> {
+        let some = [
+            r.last_value.is_some(),
+            r.min.is_some(),
+            r.max.is_some(),
+            r.first_value.is_some(),
+        ];
+        let consistent = if r.len == 0 {
+            some.iter().all(|s| !s)
+        } else {
+            some.iter().all(|s| *s)
+        };
+        if !consistent {
+            return Err(
+                "invalid MinMax: min/max/first_value/last_value must all be null iff len is 0",
+            );
+        }
+        // add() counts at most one pair per sample after the first and merge()
+        // at most one boundary pair, so pairs <= len - 1 always holds. Enforcing
+        // it also keeps merge() from tearing: its pair sum can't overflow
+        // unless `self.len += v.len` (its first, all-or-nothing write) does.
+        let pairs = u64::from(r.ascending_pairs) + u64::from(r.descending_pairs);
+        if pairs > u64::from(r.len.saturating_sub(1)) {
+            return Err("invalid MinMax: ascending_pairs + descending_pairs must be <= len - 1");
+        }
+        Ok(MinMax {
+            len: r.len,
+            ascending_pairs: r.ascending_pairs,
+            descending_pairs: r.descending_pairs,
+            last_value: r.last_value,
+            min: r.min,
+            max: r.max,
+            first_value: r.first_value,
+        })
+    }
 }
 
 impl<T: PartialOrd + Clone> MinMax<T> {
@@ -720,5 +787,156 @@ mod test_nan_inf {
     fn test_sortiness_with_infinity() {
         let minmax: MinMax<f64> = vec![1.0, 2.0, f64::INFINITY].into_iter().collect();
         assert_eq!(minmax.sortiness(), 1.0); // ascending including infinity
+    }
+}
+
+#[cfg(test)]
+mod test_serde {
+    use super::MinMax;
+    use serde::Serialize;
+
+    /// Field-for-field stand-in for a hand-crafted wire payload.
+    #[derive(Serialize)]
+    struct Raw {
+        len: u32,
+        ascending_pairs: u32,
+        descending_pairs: u32,
+        last_value: Option<f64>,
+        min: Option<f64>,
+        max: Option<f64>,
+        first_value: Option<f64>,
+    }
+
+    fn roundtrip<T>(m: &MinMax<T>) -> MinMax<T>
+    where
+        T: Serialize + serde::de::DeserializeOwned,
+    {
+        postcard::from_bytes(&postcard::to_allocvec(m).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn valid_states_roundtrip() {
+        let empty = MinMax::<f64>::new();
+        assert!(roundtrip(&empty) == empty);
+
+        let mut one = MinMax::new();
+        one.add(3.0f64);
+        assert!(roundtrip(&one) == one);
+
+        let mut many = MinMax::new();
+        for v in [3.0f64, 1.0, 4.0, 1.0, 5.0] {
+            many.add(v);
+        }
+        let mut back = roundtrip(&many);
+        assert!(back == many);
+        back.add(9.0); // fast path still works after a round-trip
+        assert_eq!(back.max(), Some(&9.0));
+
+        // NaN comparisons count no pair, so pairs < len - 1 must be accepted
+        let mut nan = MinMax::new();
+        for v in [1.0f64, f64::NAN, 2.0, 3.0] {
+            nan.add(v);
+        }
+        let back = roundtrip(&nan);
+        assert_eq!(back.len(), 4);
+        assert_eq!(back.sortiness(), nan.sortiness());
+
+        let mut bytes = MinMax::<Vec<u8>>::new();
+        bytes.add_bytes(b"b");
+        bytes.add_bytes(b"a");
+        bytes.add_bytes(b"c");
+        assert!(roundtrip(&bytes) == bytes);
+    }
+
+    #[test]
+    fn same_wire_format_as_plain_fields() {
+        let mut m = MinMax::new();
+        for v in [2.0f64, 1.0, 3.0] {
+            m.add(v);
+        }
+        let raw = Raw {
+            len: 3,
+            ascending_pairs: 1,
+            descending_pairs: 1,
+            last_value: Some(3.0),
+            min: Some(1.0),
+            max: Some(3.0),
+            first_value: Some(2.0),
+        };
+        assert_eq!(
+            postcard::to_allocvec(&m).unwrap(),
+            postcard::to_allocvec(&raw).unwrap()
+        );
+    }
+
+    #[test]
+    fn inconsistent_payloads_are_rejected() {
+        let bad = [
+            // len >= 2 with no values: used to be UB on the next add()
+            Raw {
+                len: 5,
+                ascending_pairs: 0,
+                descending_pairs: 0,
+                last_value: None,
+                min: None,
+                max: None,
+                first_value: None,
+            },
+            // min set but last_value missing: used to be UB after merge + add
+            Raw {
+                len: 1,
+                ascending_pairs: 0,
+                descending_pairs: 0,
+                last_value: None,
+                min: Some(0.5),
+                max: Some(0.5),
+                first_value: Some(0.5),
+            },
+            // len 0 with values
+            Raw {
+                len: 0,
+                ascending_pairs: 0,
+                descending_pairs: 0,
+                last_value: Some(1.0),
+                min: Some(1.0),
+                max: Some(1.0),
+                first_value: Some(1.0),
+            },
+            // empty with a huge pair count: merge's pair sum could overflow-panic
+            // after len/min/max were updated but before last_value was
+            Raw {
+                len: 0,
+                ascending_pairs: u32::MAX,
+                descending_pairs: 0,
+                last_value: None,
+                min: None,
+                max: None,
+                first_value: None,
+            },
+            // more pairs than adjacent samples
+            Raw {
+                len: 3,
+                ascending_pairs: 2,
+                descending_pairs: 1,
+                last_value: Some(1.0),
+                min: Some(1.0),
+                max: Some(3.0),
+                first_value: Some(3.0),
+            },
+            // pair sum that overflows u32 if added naively
+            Raw {
+                len: u32::MAX,
+                ascending_pairs: u32::MAX,
+                descending_pairs: u32::MAX,
+                last_value: Some(1.0),
+                min: Some(1.0),
+                max: Some(1.0),
+                first_value: Some(1.0),
+            },
+        ];
+        for raw in &bad {
+            let bytes = postcard::to_allocvec(raw).unwrap();
+            assert!(postcard::from_bytes::<MinMax<f64>>(&bytes).is_err());
+        }
     }
 }
