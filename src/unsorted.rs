@@ -1448,18 +1448,24 @@ impl<T: PartialOrd + Send> Unsorted<T> {
         }
     }
 
-    /// Add a value assuming it's greater than all existing values.
-    /// NaN values are skipped, as in [`Self::add`].
+    /// Add a value that is expected to be `>=` every existing value, keeping
+    /// the data sorted without a later sort.
+    ///
+    /// If `value` is smaller than the last value, the data is marked unsorted
+    /// and sorted lazily on the next statistic, so a misordered push costs a
+    /// sort but never gives a wrong result. NaN values are skipped, as in
+    /// [`Self::add`].
     #[inline]
     pub fn push_ascending(&mut self, value: T) {
         if is_incomparable(&value) {
             return;
         }
-        if let Some(last) = self.data.last() {
-            debug_assert!(last.0 <= value, "Value must be >= than last element");
+        if let Some(last) = self.data.last()
+            && value < last.0
+        {
+            self.sorted = false;
         }
         self.data.push(Partial(value));
-        // Data remains sorted
     }
 }
 
@@ -1467,11 +1473,14 @@ impl<T: PartialOrd + PartialEq + Clone + Send + Sync> Unsorted<T> {
     #[inline]
     /// Returns the cardinality of the data.
     /// Set `sorted` to `true` if the data is already sorted.
-    /// Set `parallel_threshold` to `0` to force sequential processing.
-    /// Set `parallel_threshold` to `1` to use the default parallel threshold (`10_000`).
-    /// Set `parallel_threshold` to `2` to force parallel processing.
-    /// Set `parallel_threshold` to any other value to use a custom parallel threshold
-    /// greater than the default threshold of `10_000`.
+    ///
+    /// `parallel_threshold` selects the counting strategy:
+    /// - `0`: always sequential
+    /// - `1`: always parallel (for 2+ elements; lengths 0 and 1 return directly)
+    /// - any other `n`: parallel only when `len > max(n, 10_240)`, so `2` (or any
+    ///   value up to `10_240`) means "use the default threshold of `10_240`"
+    ///
+    /// The result is the same either way; only the speed differs.
     pub fn cardinality(&mut self, sorted: bool, parallel_threshold: usize) -> u64 {
         const CHUNK_SIZE: usize = 2048; // Process data in chunks of 2048 elements
         const DEFAULT_PARALLEL_THRESHOLD: usize = 10_240; // multiple of 2048
@@ -1729,17 +1738,14 @@ impl<T: PartialOrd + ToPrimitive + Send + Sync> Unsorted<T> {
 }
 
 impl<T: PartialOrd + ToPrimitive + Clone + Send> Unsorted<T> {
-    /// Returns the quartiles of the data using selection algorithm.
+    /// Returns the quartiles of the data using a selection algorithm.
     ///
-    /// This implementation uses a selection algorithm (quickselect) to find quartiles
-    /// in O(n) average time complexity instead of O(n log n) sorting.
-    /// Requires T to implement Clone to create a working copy of the data.
-    ///
-    /// **Performance Note**: While theoretically O(n) vs O(n log n), this implementation
-    /// is often slower than the sorting-based approach for small to medium datasets due to:
-    /// - Need to find multiple order statistics (3 separate quickselect calls)
-    /// - Overhead of copying data to avoid mutation
-    /// - Rayon's highly optimized parallel sorting
+    /// Identical to [`Self::quartiles_zero_copy`] (same algorithm, same
+    /// results), but needlessly takes `&mut self`.
+    #[deprecated(
+        since = "0.58.0",
+        note = "use `quartiles()` (fastest when other order statistics follow, since it caches the sort) or `quartiles_zero_copy()` (no mutation)"
+    )]
     #[inline]
     pub fn quartiles_with_selection(&mut self) -> Option<(f64, f64, f64)> {
         if self.data.is_empty() {
@@ -1751,11 +1757,13 @@ impl<T: PartialOrd + ToPrimitive + Clone + Send> Unsorted<T> {
 }
 
 impl<T: PartialOrd + ToPrimitive + Send> Unsorted<T> {
-    /// Returns the quartiles using zero-copy selection algorithm.
+    /// Returns the quartiles via selection on an index vector, without sorting
+    /// or mutating the data (takes `&self`).
     ///
-    /// This implementation avoids copying data by working with indices instead,
-    /// providing better performance than the clone-based selection approach.
-    /// The algorithm is O(n) average time and only allocates a vector of indices (usize).
+    /// O(n) average time, but it allocates one `usize` index per element and
+    /// doesn't cache anything. When you'll compute other order statistics too,
+    /// [`Self::quartiles`] is usually faster, because its one cached sort is
+    /// reused by median and percentiles.
     #[inline]
     #[must_use]
     pub fn quartiles_zero_copy(&self) -> Option<(f64, f64, f64)> {
@@ -1903,6 +1911,8 @@ impl<T: PartialOrd + Clone + Send> Unsorted<T> {
 }
 
 #[cfg(test)]
+// still exercises the deprecated `quartiles_with_selection` for equivalence
+#[allow(deprecated)]
 mod test {
     use super::*;
 
@@ -3223,6 +3233,28 @@ mod test {
     }
 
     #[test]
+    fn push_ascending_out_of_order_still_gives_correct_stats() {
+        // Misuse used to be caught only by a debug_assert; in release it left
+        // `sorted == true` over unsorted data and gave wrong order statistics.
+        let mut u = Unsorted::with_capacity(4);
+        for v in [1.0, 5.0, 2.0, 4.0] {
+            u.push_ascending(v);
+        }
+        assert_eq!(u.median(), Some(3.0));
+        assert_eq!(u.quartiles(), Some((1.5, 3.0, 4.5)));
+        // in-order pushes stay sorted without a sort
+        let mut s = Unsorted::with_capacity(3);
+        for v in [1.0, 2.0, 2.0] {
+            s.push_ascending(v);
+        }
+        assert!(
+            s.sorted,
+            "in-order pushes (incl. a duplicate) must keep the sort cache"
+        );
+        assert_eq!(s.median(), Some(2.0));
+    }
+
+    #[test]
     fn nan_is_skipped_on_every_input_path() {
         let mut a = Unsorted::new();
         a.add(f64::NAN);
@@ -3367,6 +3399,8 @@ mod test {
 }
 
 #[cfg(test)]
+// still times the deprecated `quartiles_with_selection` for comparison
+#[allow(deprecated)]
 mod bench {
     use super::*;
     use std::time::Instant;
