@@ -12,7 +12,6 @@ High-performance Rust streaming statistics library. Fork of BurntSushi's streami
 - `src/unsorted.rs` - Unsorted<T>: lazy-sorted quantiles, gini, kurtosis, MAD, mode
 - `src/frequency.rs` - Frequencies<T>: exact frequency counting with foldhash
 - `src/minmax.rs` - MinMax<T>: min/max tracking with sort order detection
-- `src/sorted.rs` - Sorted<T>: BinaryHeap-based (rarely used)
 
 ## Commands
 - `cargo build` / `cargo build --release`
