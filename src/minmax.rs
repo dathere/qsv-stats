@@ -16,6 +16,15 @@ pub enum SortOrder {
 /// A commutative data structure for tracking minimum and maximum values
 /// and detecting sort order in a stream of data.
 ///
+/// Bounds are exact for totally ordered types and for `f64`, where NaN is
+/// ignored unless every value is NaN.
+///
+/// **Warning:** for other partially ordered types, such as tuples or structs
+/// holding a float, bounds are best effort. When a component is NaN, the
+/// result can depend on arrival order and on how the stream was split before
+/// merging, and a NaN-bearing value such as `(0, NaN)` can be reported as a
+/// bound. Filter such values out before adding them if that matters.
+///
 /// Deserialization rejects inconsistent states (`len == 0` must coincide
 /// with no min/max), which the `add` fast paths rely on.
 #[derive(Clone, Copy, Deserialize, Serialize, Eq, PartialEq)]

@@ -134,6 +134,7 @@ fn bench_f64(c: &mut Criterion) {
     });
     // NaN-free random input: the shape qsv feeds (it skips NaN upstream)
     let clean: Vec<f64> = data.iter().copied().filter(|v| v.is_finite()).collect();
+    group.throughput(Throughput::Elements(clean.len() as u64));
     group.bench_function("random", |b| {
         b.iter(|| {
             let mut mm: MinMax<f64> = MinMax::new();
@@ -143,6 +144,7 @@ fn bench_f64(c: &mut Criterion) {
             black_box(mm)
         });
     });
+    group.throughput(Throughput::Elements(N as u64));
     // sorted input: the pair-order branch is perfectly predictable here, so
     // this guards the branch-free fast path against regressing the easy case
     let sorted: Vec<f64> = (0..N).map(|i| i as f64).collect();
