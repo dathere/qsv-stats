@@ -475,22 +475,27 @@ impl MinMax<Vec<u8>> {
                     )
                 };
                 let key = prefix_key(sample);
-                let ord = lex_cmp_keyed(key, sample, last);
-                // Branchless: on unsorted data the Less/Greater outcome is a coin flip.
-                self.ascending_pairs += u32::from(ord != Ordering::Less);
-                self.descending_pairs += u32::from(ord == Ordering::Less);
-                // Equal: sample == last, which is already within [min, max] and
-                // already held in last_value - nothing to do.
-                if ord != Ordering::Equal {
-                    // Checking both bounds is equivalent to checking only the one on
-                    // `ord`'s side: min <= last <= max, so a sample below last can't
-                    // exceed max and one above last can't undercut min.
-                    if lex_cmp_keyed(key, sample, max) == Ordering::Greater {
-                        set_bytes(max, sample);
-                    } else if lex_cmp_keyed(key, sample, min) == Ordering::Less {
-                        set_bytes(min, sample);
-                    }
+                // Bounds first: min <= last <= max, so a new max is also above last
+                // (ascending) and a new min below it (descending). On sorted input -
+                // e.g. time series, whose shared prefixes defeat the key - one compare
+                // settles the sample instead of two.
+                if lex_cmp_keyed(key, sample, max) == Ordering::Greater {
+                    self.ascending_pairs += 1;
+                    set_bytes(max, sample);
                     set_bytes(last, sample);
+                } else if lex_cmp_keyed(key, sample, min) == Ordering::Less {
+                    self.descending_pairs += 1;
+                    set_bytes(min, sample);
+                    set_bytes(last, sample);
+                } else {
+                    let ord = lex_cmp_keyed(key, sample, last);
+                    // Branchless: on unsorted data the Less/Greater outcome is a coin flip.
+                    self.ascending_pairs += u32::from(ord != Ordering::Less);
+                    self.descending_pairs += u32::from(ord == Ordering::Less);
+                    // Equal: sample is already held in last_value.
+                    if ord != Ordering::Equal {
+                        set_bytes(last, sample);
+                    }
                 }
                 self.len += 1;
                 return;
@@ -1125,6 +1130,23 @@ mod test_lex_cmp {
         for s in &stream {
             fast.add_bytes(s);
             slow.add(s.to_vec());
+        }
+        assert!(fast == slow, "add_bytes diverged from add");
+    }
+
+    #[test]
+    fn add_bytes_matches_add_on_monotonic_runs_with_shared_prefix() {
+        let ts = |i: u32| format!("2020-01-01T{i:08}").into_bytes();
+        let mut stream: Vec<Vec<u8>> = (0..50).map(ts).collect(); // ascending: new max each time
+        stream.push(ts(10)); // single descent into the middle
+        stream.extend((51..60).map(ts)); // ascending again
+        stream.extend((0..20).rev().map(|i| format!("2019-12-31T{i:08}").into_bytes())); // new mins
+        stream.push(ts(55)); // in-range, neither bound
+        let mut fast = MinMax::<Vec<u8>>::new();
+        let mut slow = MinMax::<Vec<u8>>::new();
+        for s in &stream {
+            fast.add_bytes(s);
+            slow.add(s.clone());
         }
         assert!(fast == slow, "add_bytes diverged from add");
     }
