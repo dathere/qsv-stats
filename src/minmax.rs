@@ -1094,6 +1094,7 @@ mod test_lex_cmp {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)] // ~5.6M comparisons of safe code; far too slow under Miri
     fn lex_cmp_matches_slice_cmp() {
         let c = corpus();
         for a in &c {
