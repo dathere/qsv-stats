@@ -27,7 +27,8 @@ pub struct MinMax<T> {
     ascending_pairs: u32,
     descending_pairs: u32,
     last_value: Option<T>,
-    // Warm fields: accessed conditionally (min/max only on updates, first_value only at len==1).
+    // Warm fields: min/max are compared on every add() for plain-data types and only
+    // when a bound may move for the rest; first_value only at len==1.
     min: Option<T>,
     max: Option<T>,
     first_value: Option<T>,
@@ -112,6 +113,31 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 // SAFETY: len >= 2 implies last_value, min, max are all Some
                 // (set during the len == 0 and len == 1 branches below).
                 let last = unsafe { self.last_value.as_ref().unwrap_unchecked() };
+                // Small plain-data types (f64, i64, usize): compares and copies
+                // are cheap, so do all four unconditionally. On unsorted input
+                // the `sample >= last` branch below is a coin flip and its
+                // mispredicts dominate; this form compiles branch-free. Same
+                // result as the branchy path while `min <= last <= max`
+                // holds: at most one bound moves, and comparisons against
+                // NaN are false either way. (Merging a partial whose first
+                // sample was NaN breaks that invariant, and the two paths can
+                // then disagree.) Everything else keeps the branchy path, where
+                // skipping a compare is worth more than avoiding a mispredict.
+                if small_plain_data::<T>() {
+                    self.ascending_pairs += u32::from(sample >= *last);
+                    self.descending_pairs += u32::from(sample < *last);
+                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
+                    if sample > *max {
+                        max.clone_from(&sample);
+                    }
+                    let min = unsafe { self.min.as_mut().unwrap_unchecked() };
+                    if sample < *min {
+                        min.clone_from(&sample);
+                    }
+                    *unsafe { self.last_value.as_mut().unwrap_unchecked() } = sample;
+                    self.len += 1;
+                    return;
+                }
                 if sample >= *last {
                     self.ascending_pairs += 1;
                     // Invariant: max >= last, so sample >= last means sample
@@ -348,6 +374,18 @@ impl<T: PartialOrd + Clone> MinMax<T> {
             }
         }
     }
+}
+
+/// Whether `T` takes the branch-free fast path in [`MinMax::add`]: no drop
+/// glue and at most 8 bytes. The size cap keeps out types that are plain data
+/// but costly to compare (`&str`, `&[u8]`, large arrays), for which the extra
+/// unconditional compares would cost more than the mispredicts they avoid.
+/// It's a heuristic: a thin reference to a costly-to-compare type still
+/// qualifies, and so do `&str`/`&[u8]` on 32-bit targets, where they are
+/// 8 bytes.
+#[inline(always)]
+const fn small_plain_data<T>() -> bool {
+    !core::mem::needs_drop::<T>() && size_of::<T>() <= 8
 }
 
 /// The first 8 bytes of `s` as a big-endian `u64`, zero-padded when `s` is shorter.
@@ -901,6 +939,72 @@ mod test_nan_inf {
         let minmax: MinMax<f64> = vec![1.0, 2.0, f64::INFINITY].into_iter().collect();
         assert_eq!(minmax.sortiness(), 1.0); // ascending including infinity
     }
+
+    /// `add` takes a branch-free fast path for types without drop glue and a
+    /// branchy one for the rest; both must agree after every sample,
+    /// including across NaNs and infinities.
+    #[test]
+    fn branch_free_add_matches_branchy_add() {
+        use super::small_plain_data;
+
+        // Same ordering as f64, but has drop glue, so it takes the branchy path.
+        #[derive(Clone, PartialEq, PartialOrd)]
+        struct Droppy(f64);
+        impl Drop for Droppy {
+            fn drop(&mut self) {}
+        }
+        assert!(small_plain_data::<f64>());
+        assert!(small_plain_data::<i64>());
+        assert!(small_plain_data::<usize>());
+        assert!(!small_plain_data::<Droppy>());
+        assert!(!small_plain_data::<Vec<u8>>());
+        // plain data, but costly to compare: must stay on the branchy path
+        assert!(!small_plain_data::<[u8; 64]>());
+        // fat references are 16 bytes only with 64-bit pointers
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(!small_plain_data::<&str>());
+            assert!(!small_plain_data::<&[u8]>());
+        }
+
+        let bits = |v: Option<f64>| v.map(f64::to_bits);
+        let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
+        for round in 0..200 {
+            let mut flat: MinMax<f64> = MinMax::new();
+            let mut branchy: MinMax<Droppy> = MinMax::new();
+            for i in 0..64 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let v = match s % 16 {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    2 => f64::NEG_INFINITY,
+                    // a small value range gives plenty of ties
+                    _ => ((s >> 8) % 9) as f64 - 4.0,
+                };
+                flat.add(v);
+                branchy.add(Droppy(v));
+                assert_eq!(
+                    bits(flat.min().copied()),
+                    bits(branchy.min().map(|d| d.0)),
+                    "min, round {round} step {i}"
+                );
+                assert_eq!(
+                    bits(flat.max().copied()),
+                    bits(branchy.max().map(|d| d.0)),
+                    "max, round {round} step {i}"
+                );
+                assert_eq!(flat.len(), branchy.len());
+                assert_eq!(flat.sort_order(), branchy.sort_order());
+                assert_eq!(
+                    flat.sortiness().to_bits(),
+                    branchy.sortiness().to_bits(),
+                    "sortiness, round {round} step {i}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1141,7 +1245,11 @@ mod test_lex_cmp {
         let mut stream: Vec<Vec<u8>> = (0..50).map(ts).collect(); // ascending: new max each time
         stream.push(ts(10)); // single descent into the middle
         stream.extend((51..60).map(ts)); // ascending again
-        stream.extend((0..20).rev().map(|i| format!("2019-12-31T{i:08}").into_bytes())); // new mins
+        stream.extend(
+            (0..20)
+                .rev()
+                .map(|i| format!("2019-12-31T{i:08}").into_bytes()),
+        ); // new mins
         stream.push(ts(55)); // in-range, neither bound
         let mut fast = MinMax::<Vec<u8>>::new();
         let mut slow = MinMax::<Vec<u8>>::new();

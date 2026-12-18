@@ -132,6 +132,18 @@ fn bench_f64(c: &mut Criterion) {
             black_box(mm)
         });
     });
+    // sorted input: the pair-order branch is perfectly predictable here, so
+    // this guards the branch-free fast path against regressing the easy case
+    let sorted: Vec<f64> = (0..N).map(|i| i as f64).collect();
+    group.bench_function("sorted", |b| {
+        b.iter(|| {
+            let mut mm: MinMax<f64> = MinMax::new();
+            for v in &sorted {
+                mm.add(black_box(*v));
+            }
+            black_box(mm)
+        });
+    });
     group.finish();
 }
 
@@ -143,6 +155,16 @@ fn bench_i64(c: &mut Criterion) {
         b.iter(|| {
             let mut mm: MinMax<i64> = MinMax::new();
             for v in &data {
+                mm.add(black_box(*v));
+            }
+            black_box(mm)
+        });
+    });
+    let sorted: Vec<i64> = (0..N as i64).collect();
+    group.bench_function("sorted", |b| {
+        b.iter(|| {
+            let mut mm: MinMax<i64> = MinMax::new();
+            for v in &sorted {
                 mm.add(black_box(*v));
             }
             black_box(mm)
