@@ -120,9 +120,8 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 // result as the branchy path while `min <= last <= max`
                 // holds: at most one bound moves, and comparisons against
                 // NaN are false either way. (Merging a partial whose first
-                // sample was NaN breaks that invariant; the two paths can
-                // then disagree, and neither is right.) Everything else keeps the
-                // branchy path, where skipping a compare is worth more than
+                // sample was NaN breaks that invariant, and the two paths can
+                // then disagree.) Everything else keeps the branchy path, where skipping a compare is worth more than
                 // avoiding a mispredict.
                 if small_plain_data::<T>() {
                     self.ascending_pairs += u32::from(sample >= *last);
