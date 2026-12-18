@@ -350,6 +350,110 @@ impl<T: PartialOrd + Clone> MinMax<T> {
     }
 }
 
+/// The first 8 bytes of `s` as a big-endian `u64`, zero-padded when `s` is shorter.
+///
+/// Built from (possibly overlapping) in-bounds loads instead of a byte loop or a
+/// variable-length copy; overlapping bytes land on the same bit positions, so OR-ing
+/// them is harmless.
+#[inline(always)]
+fn prefix_key(s: &[u8]) -> u64 {
+    let n = s.len();
+    if let Some(head) = s.first_chunk::<8>() {
+        u64::from_be_bytes(*head)
+    } else if n >= 4 {
+        // 4..=7 bytes: s[..4] fills bytes 0..4 and s[n-4..] fills bytes n-4..n.
+        let hi = u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]]));
+        let lo = u64::from(u32::from_be_bytes([s[n - 4], s[n - 3], s[n - 2], s[n - 1]]));
+        (hi << 32) | (lo << (8 * (8 - n)))
+    } else if n > 0 {
+        // 1..=3 bytes: s[0], s[n/2] and s[n-1] cover every byte.
+        let mid = n / 2;
+        (u64::from(s[0]) << 56)
+            | (u64::from(s[mid]) << (56 - 8 * mid))
+            | (u64::from(s[n - 1]) << (56 - 8 * (n - 1)))
+    } else {
+        0
+    }
+}
+
+/// Lexicographic byte comparison, identical in result to `a.cmp(b)`.
+///
+/// Different zero-padded 8-byte prefixes order exactly as the slices do: at the first
+/// differing position either both slices have a real byte there, or the shorter one
+/// has ended (pad 0) while the other holds a non-zero byte - and a slice that ends
+/// first is the lesser. Equal prefixes of two slices of at most 8 bytes mean one is a
+/// zero-extension of the other, so the length decides. Only the remaining ties pay
+/// for the out-of-line `memcmp`.
+#[cfg(test)]
+#[inline(always)]
+fn lex_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    lex_cmp_keyed(prefix_key(a), a, b)
+}
+
+/// [`lex_cmp`] with `a`'s key precomputed (`ka == prefix_key(a)`).
+#[inline(always)]
+fn lex_cmp_keyed(ka: u64, a: &[u8], b: &[u8]) -> Ordering {
+    let kb = prefix_key(b);
+    if ka != kb {
+        return ka.cmp(&kb);
+    }
+    if a.len() <= 8 && b.len() <= 8 {
+        return a.len().cmp(&b.len());
+    }
+    a.cmp(b)
+}
+
+/// Inline capacity used by [`set_bytes`]'s fast path.
+const SET_BYTES_INLINE: usize = 32;
+
+/// `dst.clear(); dst.extend_from_slice(src)`, without the out-of-line `memcpy` call
+/// for short values.
+///
+/// Values up to [`SET_BYTES_INLINE`] bytes are copied with two (possibly overlapping)
+/// unaligned loads/stores of the widest width that fits, the way `memcpy` handles small
+/// sizes internally - but inlined.
+#[inline(always)]
+fn set_bytes(dst: &mut Vec<u8>, src: &[u8]) {
+    let n = src.len();
+    if n <= SET_BYTES_INLINE && dst.capacity() >= SET_BYTES_INLINE {
+        let s = src.as_ptr();
+        let d = dst.as_mut_ptr();
+        // safety: `n <= SET_BYTES_INLINE <= dst.capacity()`, so every store below lands in
+        // dst's allocation; every load reads within `src[..n]` (each pair is `[0, w)` and
+        // `[n - w, n)` with `w <= n`). `src` and `dst` cannot overlap: `src` is borrowed
+        // shared while `dst` is borrowed mutably. All `n` bytes are written before
+        // `set_len(n)`, and `u8` has no drop or validity requirements.
+        unsafe {
+            if n >= 16 {
+                let a = s.cast::<u128>().read_unaligned();
+                let b = s.add(n - 16).cast::<u128>().read_unaligned();
+                d.cast::<u128>().write_unaligned(a);
+                d.add(n - 16).cast::<u128>().write_unaligned(b);
+            } else if n >= 8 {
+                let a = s.cast::<u64>().read_unaligned();
+                let b = s.add(n - 8).cast::<u64>().read_unaligned();
+                d.cast::<u64>().write_unaligned(a);
+                d.add(n - 8).cast::<u64>().write_unaligned(b);
+            } else if n >= 4 {
+                let a = s.cast::<u32>().read_unaligned();
+                let b = s.add(n - 4).cast::<u32>().read_unaligned();
+                d.cast::<u32>().write_unaligned(a);
+                d.add(n - 4).cast::<u32>().write_unaligned(b);
+            } else if n > 0 {
+                *d = *s;
+                *d.add(n / 2) = *s.add(n / 2);
+                *d.add(n - 1) = *s.add(n - 1);
+            }
+            dst.set_len(n);
+        }
+    } else {
+        dst.clear();
+        // grow once to the inline capacity so later short values take the fast path
+        dst.reserve(n.max(SET_BYTES_INLINE));
+        dst.extend_from_slice(src);
+    }
+}
+
 impl MinMax<Vec<u8>> {
     /// Add a byte slice sample, avoiding heap allocation when the value doesn't
     /// update min, max, or `first_value`. Only `last_value` is always updated
@@ -362,28 +466,37 @@ impl MinMax<Vec<u8>> {
     pub fn add_bytes(&mut self, sample: &[u8]) {
         match self.len {
             2.. => {
-                // SAFETY: len >= 2 implies last_value, min, max are all Some.
-                // Vec<u8> comparisons are total, so there is no NaN path.
-                let last = unsafe { self.last_value.as_ref().unwrap_unchecked() };
-                if sample >= last.as_slice() {
+                // SAFETY: len >= 2 implies last_value, min and max are all Some.
+                let (last, min, max) = unsafe {
+                    (
+                        self.last_value.as_mut().unwrap_unchecked(),
+                        self.min.as_mut().unwrap_unchecked(),
+                        self.max.as_mut().unwrap_unchecked(),
+                    )
+                };
+                let key = prefix_key(sample);
+                // Bounds first: min <= last <= max, so a new max is also above last
+                // (ascending) and a new min below it (descending). On sorted input -
+                // e.g. time series, whose shared prefixes defeat the key - one compare
+                // settles the sample instead of two.
+                if lex_cmp_keyed(key, sample, max) == Ordering::Greater {
                     self.ascending_pairs += 1;
-                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                    if sample > max.as_slice() {
-                        max.clear();
-                        max.extend_from_slice(sample);
-                    }
-                } else {
+                    set_bytes(max, sample);
+                    set_bytes(last, sample);
+                } else if lex_cmp_keyed(key, sample, min) == Ordering::Less {
                     self.descending_pairs += 1;
-                    let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    if sample < min.as_slice() {
-                        min.clear();
-                        min.extend_from_slice(sample);
+                    set_bytes(min, sample);
+                    set_bytes(last, sample);
+                } else {
+                    let ord = lex_cmp_keyed(key, sample, last);
+                    // Branchless: on unsorted data the Less/Greater outcome is a coin flip.
+                    self.ascending_pairs += u32::from(ord != Ordering::Less);
+                    self.descending_pairs += u32::from(ord == Ordering::Less);
+                    // Equal: sample is already held in last_value.
+                    if ord != Ordering::Equal {
+                        set_bytes(last, sample);
                     }
                 }
-                // SAFETY: len >= 2 implies last_value is Some; reuse its allocation.
-                let last_mut = unsafe { self.last_value.as_mut().unwrap_unchecked() };
-                last_mut.clear();
-                last_mut.extend_from_slice(sample);
                 self.len += 1;
                 return;
             }
@@ -937,6 +1050,122 @@ mod test_serde {
         for raw in &bad {
             let bytes = postcard::to_allocvec(raw).unwrap();
             assert!(postcard::from_bytes::<MinMax<f64>>(&bytes).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_lex_cmp {
+    use super::{MinMax, SET_BYTES_INLINE, lex_cmp, prefix_key, set_bytes};
+
+    /// Every slice of length 0..=10 over an alphabet that includes 0x00 (the pad byte) and
+    /// 0xFF, so ties on the padded prefix and "ends first" vs "zero byte" are all exercised.
+    fn corpus() -> Vec<Vec<u8>> {
+        const ALPHABET: [u8; 3] = [0x00, 0x61, 0xFF];
+        let mut out = vec![Vec::new()];
+        let mut frontier = vec![Vec::new()];
+        for len in 1..=10 {
+            let mut next = Vec::new();
+            for s in &frontier {
+                for &b in &ALPHABET {
+                    let mut t: Vec<u8> = s.clone();
+                    t.push(b);
+                    next.push(t);
+                }
+            }
+            // keep the corpus small at the longer lengths, where only the prefix matters
+            if len > 5 {
+                next.truncate(400);
+            }
+            out.extend(next.iter().cloned());
+            frontier = next;
+        }
+        out
+    }
+
+    #[test]
+    fn prefix_key_is_the_zero_padded_big_endian_prefix() {
+        for s in corpus() {
+            let mut padded = [0u8; 8];
+            let n = s.len().min(8);
+            padded[..n].copy_from_slice(&s[..n]);
+            assert_eq!(prefix_key(&s), u64::from_be_bytes(padded), "{s:?}");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)] // ~5.6M comparisons of safe code; far too slow under Miri
+    fn lex_cmp_matches_slice_cmp() {
+        let c = corpus();
+        for a in &c {
+            for b in &c {
+                assert_eq!(
+                    lex_cmp(a, b),
+                    a.as_slice().cmp(b.as_slice()),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_bytes_matches_add_on_a_mixed_stream() {
+        let stream: Vec<&[u8]> = vec![
+            b"m",
+            b"m",
+            b"abcdefgh",
+            b"abcdefghi",
+            b"abcdefgh\0",
+            b"abc",
+            b"abc\0",
+            b"",
+            b"zz",
+            b"zz",
+            b"a",
+            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+            b"abcdefghi",
+            b"b",
+        ];
+        let mut fast = MinMax::<Vec<u8>>::new();
+        let mut slow = MinMax::<Vec<u8>>::new();
+        for s in &stream {
+            fast.add_bytes(s);
+            slow.add(s.to_vec());
+        }
+        assert!(fast == slow, "add_bytes diverged from add");
+    }
+
+    #[test]
+    fn add_bytes_matches_add_on_monotonic_runs_with_shared_prefix() {
+        let ts = |i: u32| format!("2020-01-01T{i:08}").into_bytes();
+        let mut stream: Vec<Vec<u8>> = (0..50).map(ts).collect(); // ascending: new max each time
+        stream.push(ts(10)); // single descent into the middle
+        stream.extend((51..60).map(ts)); // ascending again
+        stream.extend((0..20).rev().map(|i| format!("2019-12-31T{i:08}").into_bytes())); // new mins
+        stream.push(ts(55)); // in-range, neither bound
+        let mut fast = MinMax::<Vec<u8>>::new();
+        let mut slow = MinMax::<Vec<u8>>::new();
+        for s in &stream {
+            fast.add_bytes(s);
+            slow.add(s.clone());
+        }
+        assert!(fast == slow, "add_bytes diverged from add");
+    }
+
+    #[test]
+    fn set_bytes_copies_every_length_into_any_prior_state() {
+        let src: Vec<u8> = (1..=40u8).collect();
+        for n in 0..=40 {
+            for prior in [Vec::new(), vec![0xEE; 3], vec![0xEE; SET_BYTES_INLINE + 9]] {
+                for warm in [false, true] {
+                    let mut dst = prior.clone();
+                    if warm {
+                        dst.reserve(SET_BYTES_INLINE);
+                    }
+                    set_bytes(&mut dst, &src[..n]);
+                    assert_eq!(dst, &src[..n], "n={n} prior={} warm={warm}", prior.len());
+                }
+            }
         }
     }
 }
