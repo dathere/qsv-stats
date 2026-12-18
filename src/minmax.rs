@@ -104,6 +104,29 @@ impl<T: PartialOrd + Clone> MinMax<T> {
         Default::default()
     }
 
+    /// Bound update for the cases the fast paths can't take: the second
+    /// sample, and a sample that can't be compared with the previous one
+    /// (one of them is NaN). Checks both bounds, and replaces outright a
+    /// bound that is itself NaN (every sample so far was), since comparison
+    /// could never displace it.
+    ///
+    /// Must stay `#[inline(always)]`. Out of line, `self` escapes into the
+    /// call and the fast path's state is forced into memory (about 4x slower
+    /// for `f64` in `benches/minmax.rs`).
+    #[inline(always)]
+    fn update_bounds_slow(&mut self, sample: &T) {
+        if let Some(min) = self.min.as_mut()
+            && (*sample < *min || stuck(min, sample))
+        {
+            min.clone_from(sample);
+        }
+        if let Some(max) = self.max.as_mut()
+            && (*sample > *max || stuck(max, sample))
+        {
+            max.clone_from(sample);
+        }
+    }
+
     /// Add a sample to the data and track min/max, the sort order & "sortiness".
     #[inline(always)]
     pub fn add(&mut self, sample: T) {
@@ -163,16 +186,7 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                     // Neither >= nor < — either sample or `last` is NaN.
                     // Fall back to checking both min and max so that a real
                     // value following a NaN-valued `last` can still update them.
-                    let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                    // A bound that is itself NaN (every sample so far was)
-                    // can't be displaced by comparison, so replace it outright.
-                    if unordered(min) || sample < *min {
-                        min.clone_from(&sample);
-                    }
-                    if unordered(max) || sample > *max {
-                        max.clone_from(&sample);
-                    }
+                    self.update_bounds_slow(&sample);
                 }
                 // SAFETY: len >= 2 implies last_value is Some.
                 *unsafe { self.last_value.as_mut().unwrap_unchecked() } = sample;
@@ -205,15 +219,7 @@ impl<T: PartialOrd + Clone> MinMax<T> {
 
         // Cold path (len == 1): update min/max independently since the
         // `min <= last <= max` invariant is not yet established.
-        if self.min.as_ref().is_some_and(unordered) {
-            // The first sample was NaN; see the NaN arm of the fast path.
-            self.min = Some(sample.clone());
-            self.max = Some(sample.clone());
-        } else if self.min.as_ref().is_none_or(|v| &sample < v) {
-            self.min = Some(sample.clone());
-        } else if self.max.as_ref().is_none_or(|v| &sample > v) {
-            self.max = Some(sample.clone());
-        }
+        self.update_bounds_slow(&sample);
 
         // Update last value and number of samples
         self.last_value = Some(sample);
@@ -249,14 +255,7 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                     }
                 } else {
                     // NaN recovery path (see `add` for details).
-                    let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                    if unordered(min) || *sample < *min {
-                        min.clone_from(sample);
-                    }
-                    if unordered(max) || *sample > *max {
-                        max.clone_from(sample);
-                    }
+                    self.update_bounds_slow(sample);
                 }
                 // SAFETY: len >= 2 implies last_value is Some; reuse its allocation.
                 unsafe { self.last_value.as_mut().unwrap_unchecked() }.clone_from(sample);
@@ -285,15 +284,7 @@ impl<T: PartialOrd + Clone> MinMax<T> {
         }
 
         // Cold path (len == 1): update min/max independently.
-        if self.min.as_ref().is_some_and(unordered) {
-            // The first sample was NaN (see `add`).
-            self.min = Some(sample.clone());
-            self.max = Some(sample.clone());
-        } else if self.min.as_ref().is_none_or(|v| sample < v) {
-            self.min = Some(sample.clone());
-        } else if self.max.as_ref().is_none_or(|v| sample > v) {
-            self.max = Some(sample.clone());
-        }
+        self.update_bounds_slow(sample);
 
         // Update last value - clone_from reuses existing allocation
         if let Some(ref mut last) = self.last_value {
@@ -389,12 +380,20 @@ impl<T: PartialOrd + Clone> MinMax<T> {
     }
 }
 
-/// Whether `v` compares as unordered with itself, as NaN does. Such a value
-/// can never be displaced from min/max by comparison, so the code that sets
-/// the bounds has to check for it.
+/// Whether `v` compares as unordered with itself, as NaN does.
 #[inline]
 fn unordered<T: PartialOrd>(v: &T) -> bool {
     v.partial_cmp(v).is_none()
+}
+
+/// Whether `bound` is stuck with respect to `sample`: it is NaN-like and the
+/// two can't be compared, so `sample` could never displace it by comparison
+/// and has to replace it outright. For `f64` this is just "`bound` is NaN".
+/// A NaN-like value that does compare against `sample`, as `(0, NaN)` does
+/// against `(1, 5.0)`, is a usable bound and is left alone.
+#[inline]
+fn stuck<T: PartialOrd>(bound: &T, sample: &T) -> bool {
+    unordered(bound) && bound.partial_cmp(sample).is_none()
 }
 
 /// Whether `T` takes the branch-free fast path in [`MinMax::add`]: no drop
@@ -612,10 +611,16 @@ impl<T: PartialOrd + Clone> Commute for MinMax<T> {
         self.len += v.len;
         // A bound that is missing (self is empty) or NaN (self has only seen
         // NaN) can't win a comparison, so v's bound replaces it outright.
-        if self.min.as_ref().is_none_or(unordered) || v.min < self.min {
+        // v.min and v.max are Some here.
+        let replace = |ours: &Option<T>, theirs: &Option<T>| match (ours, theirs) {
+            (Some(ours), Some(theirs)) => stuck(ours, theirs),
+            (None, _) => true,
+            (Some(_), None) => false,
+        };
+        if replace(&self.min, &v.min) || v.min < self.min {
             self.min = v.min;
         }
-        if self.max.as_ref().is_none_or(unordered) || v.max > self.max {
+        if replace(&self.max, &v.max) || v.max > self.max {
             self.max = v.max;
         }
 
@@ -1178,6 +1183,30 @@ mod test_nan_inf {
             assert_eq!(mm.min(), Some(&(0, 3.0)), "{name}");
         }
         assert_eq!(merged.max(), Some(&(1, 5.0)), "merge");
+
+        // (0, NaN) is unordered with itself but below (1, 5.0) and (1, 7.0),
+        // so as a bound it can still be compared against them and must stay.
+        let is_zero_nan = |v: Option<&(u64, f64)>| v.is_some_and(|v| v.0 == 0 && v.1.is_nan());
+        let second_sample = [(0u64, f64::NAN), (1, 5.0)];
+        let nan_arm = [(0u64, f64::NAN), (1, 5.0), (1, f64::NAN), (1, 7.0)];
+        for (stream, want_max) in [(&second_sample[..], (1, 5.0)), (&nan_arm[..], (1, 7.0))] {
+            let mut by_value = MinMax::new();
+            let mut by_ref = MinMax::new();
+            for v in stream {
+                by_value.add(*v);
+                by_ref.add_ref(v);
+            }
+            let mut merged: MinMax<(u64, f64)> = stream[..1].iter().copied().collect();
+            merged.merge(stream[1..].iter().copied().collect());
+            for (name, mm) in [("add", &by_value), ("add_ref", &by_ref), ("merge", &merged)] {
+                assert!(
+                    is_zero_nan(mm.min()),
+                    "{name} {stream:?}: min {:?}",
+                    mm.min()
+                );
+                assert_eq!(mm.max(), Some(&want_max), "{name} {stream:?}");
+            }
+        }
     }
 }
 
