@@ -117,9 +117,11 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 // are cheap, so do all four unconditionally. On unsorted input
                 // the `sample >= last` branch below is a coin flip and its
                 // mispredicts dominate; this form compiles branch-free. Same
-                // result as the branchy path: the `min <= last <= max`
-                // invariant means at most one bound moves, and comparisons
-                // against NaN are false either way. Everything else keeps the
+                // result as the branchy path while `min <= last <= max`
+                // holds: at most one bound moves, and comparisons against
+                // NaN are false either way. (Merging a partial whose first
+                // sample was NaN breaks that invariant; the two paths can
+                // then disagree, and neither is right.) Everything else keeps the
                 // branchy path, where skipping a compare is worth more than
                 // avoiding a mispredict.
                 if small_plain_data::<T>() {
@@ -380,7 +382,8 @@ impl<T: PartialOrd + Clone> MinMax<T> {
 /// but costly to compare (`&str`, `&[u8]`, large arrays), for which the extra
 /// unconditional compares would cost more than the mispredicts they avoid.
 /// It's a heuristic: a thin reference to a costly-to-compare type still
-/// qualifies.
+/// qualifies, and so do `&str`/`&[u8]` on 32-bit targets, where they are
+/// 8 bytes.
 #[inline(always)]
 const fn small_plain_data<T>() -> bool {
     !core::mem::needs_drop::<T>() && size_of::<T>() <= 8
@@ -957,9 +960,13 @@ mod test_nan_inf {
         assert!(!small_plain_data::<Droppy>());
         assert!(!small_plain_data::<Vec<u8>>());
         // plain data, but costly to compare: must stay on the branchy path
-        assert!(!small_plain_data::<&str>());
-        assert!(!small_plain_data::<&[u8]>());
         assert!(!small_plain_data::<[u8; 64]>());
+        // fat references are 16 bytes only with 64-bit pointers
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(!small_plain_data::<&str>());
+            assert!(!small_plain_data::<&[u8]>());
+        }
 
         let bits = |v: Option<f64>| v.map(f64::to_bits);
         let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
