@@ -113,16 +113,16 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 // SAFETY: len >= 2 implies last_value, min, max are all Some
                 // (set during the len == 0 and len == 1 branches below).
                 let last = unsafe { self.last_value.as_ref().unwrap_unchecked() };
-                // Plain-data types (f64, i64, ...): compares and copies are
-                // cheap, so do all four unconditionally. On unsorted input the
-                // `sample >= last` branch below is a coin flip and its
+                // Small plain-data types (f64, i64, usize): compares and copies
+                // are cheap, so do all four unconditionally. On unsorted input
+                // the `sample >= last` branch below is a coin flip and its
                 // mispredicts dominate; this form compiles branch-free. Same
                 // result as the branchy path: the `min <= last <= max`
                 // invariant means at most one bound moves, and comparisons
-                // against NaN are false either way. Types with drop glue
-                // (Vec<u8>, String) keep the branchy path, where skipping a
-                // compare is worth more than avoiding a mispredict.
-                if !core::mem::needs_drop::<T>() {
+                // against NaN are false either way. Everything else keeps the
+                // branchy path, where skipping a compare is worth more than
+                // avoiding a mispredict.
+                if small_plain_data::<T>() {
                     self.ascending_pairs += u32::from(sample >= *last);
                     self.descending_pairs += u32::from(sample < *last);
                     let max = unsafe { self.max.as_mut().unwrap_unchecked() };
@@ -373,6 +373,17 @@ impl<T: PartialOrd + Clone> MinMax<T> {
             }
         }
     }
+}
+
+/// Whether `T` takes the branch-free fast path in [`MinMax::add`]: no drop
+/// glue and at most 8 bytes. The size cap keeps out types that are plain data
+/// but costly to compare (`&str`, `&[u8]`, large arrays), for which the extra
+/// unconditional compares would cost more than the mispredicts they avoid.
+/// It's a heuristic: a thin reference to a costly-to-compare type still
+/// qualifies.
+#[inline(always)]
+const fn small_plain_data<T>() -> bool {
+    !core::mem::needs_drop::<T>() && size_of::<T>() <= 8
 }
 
 /// The first 8 bytes of `s` as a big-endian `u64`, zero-padded when `s` is shorter.
@@ -932,14 +943,23 @@ mod test_nan_inf {
     /// including across NaNs and infinities.
     #[test]
     fn branch_free_add_matches_branchy_add() {
+        use super::small_plain_data;
+
         // Same ordering as f64, but has drop glue, so it takes the branchy path.
         #[derive(Clone, PartialEq, PartialOrd)]
         struct Droppy(f64);
         impl Drop for Droppy {
             fn drop(&mut self) {}
         }
-        assert!(!core::mem::needs_drop::<f64>());
-        assert!(core::mem::needs_drop::<Droppy>());
+        assert!(small_plain_data::<f64>());
+        assert!(small_plain_data::<i64>());
+        assert!(small_plain_data::<usize>());
+        assert!(!small_plain_data::<Droppy>());
+        assert!(!small_plain_data::<Vec<u8>>());
+        // plain data, but costly to compare: must stay on the branchy path
+        assert!(!small_plain_data::<&str>());
+        assert!(!small_plain_data::<&[u8]>());
+        assert!(!small_plain_data::<[u8; 64]>());
 
         let bits = |v: Option<f64>| v.map(f64::to_bits);
         let mut s: u64 = 0x9E37_79B9_7F4A_7C15;
