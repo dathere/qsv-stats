@@ -117,26 +117,31 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 // are cheap, so do all four unconditionally. On unsorted input
                 // the `sample >= last` branch below is a coin flip and its
                 // mispredicts dominate; this form compiles branch-free. Same
-                // result as the branchy path while `min <= last <= max`
-                // holds: at most one bound moves, and comparisons against
-                // NaN are false either way. (Merging a partial whose first
-                // sample was NaN breaks that invariant, and the two paths can
-                // then disagree.) Everything else keeps the branchy path, where
-                // skipping a compare is worth more than avoiding a mispredict.
+                // result as the branchy path: the `min <= last <= max`
+                // invariant means at most one bound moves. An unordered pair
+                // (sample or `last` is NaN) is rare and falls through to the
+                // branchy code, whose last arm handles it. Everything else
+                // keeps the branchy path, where skipping a compare is worth
+                // more than avoiding a mispredict.
                 if small_plain_data::<T>() {
-                    self.ascending_pairs += u32::from(sample >= *last);
-                    self.descending_pairs += u32::from(sample < *last);
-                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                    if sample > *max {
-                        max.clone_from(&sample);
+                    let ascending = sample >= *last;
+                    let descending = sample < *last;
+                    if ascending | descending {
+                        self.ascending_pairs += u32::from(ascending);
+                        self.descending_pairs += u32::from(descending);
+                        let max = unsafe { self.max.as_mut().unwrap_unchecked() };
+                        if sample > *max {
+                            max.clone_from(&sample);
+                        }
+                        let min = unsafe { self.min.as_mut().unwrap_unchecked() };
+                        if sample < *min {
+                            min.clone_from(&sample);
+                        }
+                        *unsafe { self.last_value.as_mut().unwrap_unchecked() } = sample;
+                        self.len += 1;
+                        return;
                     }
-                    let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    if sample < *min {
-                        min.clone_from(&sample);
-                    }
-                    *unsafe { self.last_value.as_mut().unwrap_unchecked() } = sample;
-                    self.len += 1;
-                    return;
+                    core::hint::cold_path();
                 }
                 if sample >= *last {
                     self.ascending_pairs += 1;
@@ -159,13 +164,14 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                     // Fall back to checking both min and max so that a real
                     // value following a NaN-valued `last` can still update them.
                     let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    if sample < *min {
+                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
+                    // A bound that is itself NaN (every sample so far was)
+                    // can't be displaced by comparison, so replace it outright.
+                    if unordered(min) || sample < *min {
                         min.clone_from(&sample);
-                    } else {
-                        let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                        if sample > *max {
-                            max.clone_from(&sample);
-                        }
+                    }
+                    if unordered(max) || sample > *max {
+                        max.clone_from(&sample);
                     }
                 }
                 // SAFETY: len >= 2 implies last_value is Some.
@@ -199,7 +205,11 @@ impl<T: PartialOrd + Clone> MinMax<T> {
 
         // Cold path (len == 1): update min/max independently since the
         // `min <= last <= max` invariant is not yet established.
-        if self.min.as_ref().is_none_or(|v| &sample < v) {
+        if self.min.as_ref().is_some_and(unordered) {
+            // The first sample was NaN; see the NaN arm of the fast path.
+            self.min = Some(sample.clone());
+            self.max = Some(sample.clone());
+        } else if self.min.as_ref().is_none_or(|v| &sample < v) {
             self.min = Some(sample.clone());
         } else if self.max.as_ref().is_none_or(|v| &sample > v) {
             self.max = Some(sample.clone());
@@ -240,13 +250,12 @@ impl<T: PartialOrd + Clone> MinMax<T> {
                 } else {
                     // NaN recovery path (see `add` for details).
                     let min = unsafe { self.min.as_mut().unwrap_unchecked() };
-                    if *sample < *min {
+                    let max = unsafe { self.max.as_mut().unwrap_unchecked() };
+                    if unordered(min) || *sample < *min {
                         min.clone_from(sample);
-                    } else {
-                        let max = unsafe { self.max.as_mut().unwrap_unchecked() };
-                        if *sample > *max {
-                            max.clone_from(sample);
-                        }
+                    }
+                    if unordered(max) || *sample > *max {
+                        max.clone_from(sample);
                     }
                 }
                 // SAFETY: len >= 2 implies last_value is Some; reuse its allocation.
@@ -276,7 +285,11 @@ impl<T: PartialOrd + Clone> MinMax<T> {
         }
 
         // Cold path (len == 1): update min/max independently.
-        if self.min.as_ref().is_none_or(|v| sample < v) {
+        if self.min.as_ref().is_some_and(unordered) {
+            // The first sample was NaN (see `add`).
+            self.min = Some(sample.clone());
+            self.max = Some(sample.clone());
+        } else if self.min.as_ref().is_none_or(|v| sample < v) {
             self.min = Some(sample.clone());
         } else if self.max.as_ref().is_none_or(|v| sample > v) {
             self.max = Some(sample.clone());
@@ -374,6 +387,14 @@ impl<T: PartialOrd + Clone> MinMax<T> {
             }
         }
     }
+}
+
+/// Whether `v` compares as unordered with itself, as NaN does. Such a value
+/// can never be displaced from min/max by comparison, so the code that sets
+/// the bounds has to check for it.
+#[inline]
+fn unordered<T: PartialOrd>(v: &T) -> bool {
+    v.partial_cmp(v).is_none()
 }
 
 /// Whether `T` takes the branch-free fast path in [`MinMax::add`]: no drop
@@ -589,10 +610,12 @@ impl<T: PartialOrd + Clone> Commute for MinMax<T> {
         // v.last_value are both Some. self.last_value may still be None
         // if self was empty.
         self.len += v.len;
-        if self.min.is_none() || v.min < self.min {
+        // A bound that is missing (self is empty) or NaN (self has only seen
+        // NaN) can't win a comparison, so v's bound replaces it outright.
+        if self.min.as_ref().is_none_or(unordered) || v.min < self.min {
             self.min = v.min;
         }
-        if self.max.is_none() || v.max > self.max {
+        if self.max.as_ref().is_none_or(unordered) || v.max > self.max {
             self.max = v.max;
         }
 
@@ -1004,6 +1027,157 @@ mod test_nan_inf {
                 );
             }
         }
+    }
+
+    /// `f64` with drop glue: same ordering, but takes `add`'s branchy path.
+    #[derive(Clone, PartialEq, PartialOrd, Debug)]
+    struct Drop64(f64);
+    impl Drop for Drop64 {
+        fn drop(&mut self) {}
+    }
+
+    /// Builds one `MinMax` per chunk, merges them in order, adds `tail`, and
+    /// checks min/max against the bounds of the comparable (non-NaN) values.
+    /// With no comparable value at all, both bounds stay NaN.
+    fn check_bounds<T: PartialOrd + Clone>(
+        wrap: fn(f64) -> T,
+        unwrap: fn(&T) -> f64,
+        by_ref: bool,
+        chunks: &[&[f64]],
+        tail: &[f64],
+    ) {
+        use crate::Commute;
+
+        let add = |mm: &mut MinMax<T>, v: f64| {
+            if by_ref {
+                mm.add_ref(&wrap(v));
+            } else {
+                mm.add(wrap(v));
+            }
+        };
+        let mut merged: MinMax<T> = MinMax::new();
+        for chunk in chunks {
+            let mut part = MinMax::new();
+            for &v in *chunk {
+                add(&mut part, v);
+            }
+            merged.merge(part);
+        }
+        for &v in tail {
+            add(&mut merged, v);
+        }
+
+        let all: Vec<f64> = chunks
+            .iter()
+            .flat_map(|c| c.iter())
+            .chain(tail)
+            .copied()
+            .collect();
+        let comparable = || all.iter().copied().filter(|v| !v.is_nan());
+        let got = (merged.min().map(unwrap), merged.max().map(unwrap));
+        let ctx = format!("chunks {chunks:?} tail {tail:?} by_ref {by_ref}");
+        if all.is_empty() {
+            assert_eq!(got, (None, None), "{ctx}");
+        } else if comparable().next().is_none() {
+            assert!(got.0.unwrap().is_nan() && got.1.unwrap().is_nan(), "{ctx}");
+        } else {
+            let want = (
+                comparable().fold(f64::INFINITY, f64::min),
+                comparable().fold(f64::NEG_INFINITY, f64::max),
+            );
+            assert_eq!(got, (Some(want.0), Some(want.1)), "{ctx}");
+        }
+        assert_eq!(merged.len(), all.len(), "{ctx}");
+    }
+
+    /// Runs `check_bounds` on both `add` paths, by value and by reference.
+    fn check_bounds_everywhere(chunks: &[&[f64]], tail: &[f64]) {
+        for by_ref in [false, true] {
+            check_bounds(|v| v, |v| *v, by_ref, chunks, tail);
+            check_bounds(Drop64, |d| d.0, by_ref, chunks, tail);
+        }
+    }
+
+    #[test]
+    fn leading_nan_does_not_poison_bounds() {
+        const NAN: f64 = f64::NAN;
+        check_bounds_everywhere(&[&[NAN, 10.0, 3.0]], &[]);
+        check_bounds_everywhere(&[&[NAN, 10.0]], &[]);
+        check_bounds_everywhere(&[&[NAN, NAN, 5.0, 7.0, 2.0]], &[]);
+        check_bounds_everywhere(&[&[NAN, NAN, NAN, 5.0]], &[1.0, 9.0]);
+        // nothing comparable: bounds stay NaN
+        check_bounds_everywhere(&[&[NAN]], &[]);
+        check_bounds_everywhere(&[&[NAN, NAN, NAN]], &[]);
+    }
+
+    #[test]
+    fn merging_nan_leading_partials_keeps_bounds() {
+        const NAN: f64 = f64::NAN;
+        check_bounds_everywhere(&[&[1.0], &[NAN, 10.0]], &[5.0]);
+        check_bounds_everywhere(&[&[10.0], &[NAN, 1.0]], &[1.0]);
+        check_bounds_everywhere(&[&[NAN], &[1.0, 5.0]], &[3.0]);
+        check_bounds_everywhere(&[&[NAN], &[NAN]], &[5.0, 2.0]);
+        check_bounds_everywhere(&[&[NAN, NAN], &[4.0]], &[6.0]);
+        check_bounds_everywhere(&[&[2.0, 3.0], &[NAN], &[NAN, NAN]], &[1.0, 8.0]);
+        check_bounds_everywhere(&[&[], &[NAN], &[], &[7.0]], &[]);
+    }
+
+    #[test]
+    fn bounds_match_reference_on_chunked_nan_streams() {
+        let mut s: u64 = 0xD1B5_4A32_D192_ED03;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..300 {
+            let mut chunks: Vec<Vec<f64>> = Vec::new();
+            for _ in 0..next() % 5 {
+                let chunk = (0..next() % 6)
+                    .map(|_| {
+                        let r = next();
+                        // NaN-heavy, so leading and all-NaN chunks are common
+                        if r % 3 == 0 {
+                            f64::NAN
+                        } else {
+                            ((r >> 8) % 9) as f64 - 4.0
+                        }
+                    })
+                    .collect();
+                chunks.push(chunk);
+            }
+            let tail: Vec<f64> = (0..next() % 4)
+                .map(|_| ((next() >> 8) % 9) as f64 - 4.0)
+                .collect();
+            let chunk_refs: Vec<&[f64]> = chunks.iter().map(Vec::as_slice).collect();
+            check_bounds_everywhere(&chunk_refs, &tail);
+        }
+    }
+
+    /// A value can be unordered with itself yet still compare against others:
+    /// `(0, NaN) < (1, 5.0)`. Such a value can become one bound through the
+    /// ordinary path, so recovering it must not touch the other bound.
+    #[test]
+    fn recovering_one_unordered_bound_keeps_the_other() {
+        use crate::Commute;
+
+        let stream = [(1u64, 5.0f64), (0, f64::NAN), (0, 3.0)];
+        let mut by_value = MinMax::new();
+        let mut by_ref = MinMax::new();
+        for v in stream {
+            by_value.add(v);
+            by_ref.add_ref(&v);
+        }
+        let mut merged: MinMax<(u64, f64)> = stream[..2].iter().copied().collect();
+        merged.merge(stream[2..].iter().copied().collect());
+        // master leaves min at (0, NaN) here; what matters for this fix is that
+        // the valid max survives, and min recovers where a NaN arm sees it
+        for (name, mm) in [("add", &by_value), ("add_ref", &by_ref)] {
+            assert_eq!(mm.max(), Some(&(1, 5.0)), "{name}");
+            assert_eq!(mm.min(), Some(&(0, 3.0)), "{name}");
+        }
+        assert_eq!(merged.max(), Some(&(1, 5.0)), "merge");
     }
 }
 
