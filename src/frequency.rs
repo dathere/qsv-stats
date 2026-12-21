@@ -497,7 +497,11 @@ impl Frequencies<ByteKey> {
 
 impl<T: Eq + Hash> Commute for Frequencies<T> {
     #[inline]
-    fn merge(&mut self, v: Frequencies<T>) {
+    fn merge(&mut self, mut v: Frequencies<T>) {
+        // Counts add commutatively, so walk whichever table is smaller.
+        if self.data.len() < v.data.len() {
+            std::mem::swap(&mut self.data, &mut v.data);
+        }
         // Reserve additional capacity to avoid reallocations
         self.data.reserve(v.data.len());
 
