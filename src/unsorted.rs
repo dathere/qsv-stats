@@ -893,8 +893,9 @@ where
 }
 
 // This implementation follows Method 1 from https://en.wikipedia.org/wiki/Quartile#Method_1:
-// Q1/Q3 are the medians of the lower/upper halves, excluding the median itself when n is odd
-// (no interpolation). Changing the method changes q1/q3, IQR, fences and skewness downstream.
+// Q1/Q3 are the medians of the lower/upper halves, excluding the median itself when n is odd.
+// A half of even size averages its middle pair (so Q1 of 1..8 is 2.5), but there is no
+// fractional-rank weighting as in Method 3 (1..5 gives Q1=1.5, not 1.75). Changing the method changes q1/q3, IQR, fences and skewness downstream.
 // It divides data into quarters based on the length n = 4k + r where r is remainder.
 // For each remainder case (0,1,2,3), it uses different formulas to compute Q1, Q2, Q3.
 fn quartiles_on_sorted<T>(data: &[Partial<T>]) -> Option<(f64, f64, f64)>
