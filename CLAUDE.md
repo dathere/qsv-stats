@@ -36,7 +36,7 @@ pub trait Commute: Sized {
 | Module | Struct | Purpose |
 |--------|--------|---------|
 | **online.rs** | `OnlineStats` | Constant-space streaming mean/variance/stddev using Welford's method. Cache-optimized field layout (hot/warm/cold paths). |
-| **unsorted.rs** | `Unsorted<T>` | Collects data, lazily sorts on demand. Median, quartiles (Method 3), mode/antimodes, Gini, kurtosis, Atkinson index, MAD, percentile rank. |
+| **unsorted.rs** | `Unsorted<T>` | Collects data, lazily sorts on demand. Median, quartiles (Method 1), mode/antimodes, Gini, kurtosis, Atkinson index, MAD, percentile rank. |
 | **frequency.rs** | `Frequencies<T>` | Exact frequency counting using `hashbrown::HashMap` (foldhash hasher; `entry_ref` for borrowed byte-slice inserts). Cardinality, most/least frequent. |
 | **bytekey.rs** | `ByteKey` / `ByteKeyRef` | Byte-string key for `Frequencies<ByteKey>`: up to 23 bytes inline in 24 (wraps `compact_bytes::CompactBytes`), so short keys skip the heap alloc/free and pointer chase. Hash/Eq/Ord/serde identical to `Vec<u8>`. Built for qsv `stats` `modes` (every column's raw bytes). |
 | **minmax.rs** | `MinMax<T>` | Min/max tracking with sort order detection (`sortiness()` returns -1.0 to 1.0). |

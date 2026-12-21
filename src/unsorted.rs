@@ -121,7 +121,7 @@ where
 ///
 /// assert_eq!(stats::modes(vals.into_iter()), (vec![1, 2], 2, 2));
 /// ```
-/// This has time complexity `O(n)`
+/// (This has time complexity `O(n log n)` and space complexity `O(n)`.)
 ///
 /// If the data does not have a mode, then an empty `Vec` is returned.
 #[inline]
@@ -152,7 +152,7 @@ where
 ///
 /// assert_eq!(stats::antimodes(vals.into_iter()), (vec![3], 1, 1));
 /// ```
-/// This has time complexity `O(n)`
+/// (This has time complexity `O(n log n)` and space complexity `O(n)`.)
 ///
 /// If the data does not have an antimode, then an empty `Vec` is returned.
 #[inline]
@@ -161,9 +161,7 @@ where
     T: PartialOrd + Clone + Send,
     I: Iterator<Item = T>,
 {
-    let (antimodes_result, antimodes_count, antimodes_occurrences) =
-        it.collect::<Unsorted<T>>().antimodes();
-    (antimodes_result, antimodes_count, antimodes_occurrences)
+    it.collect::<Unsorted<T>>().antimodes()
 }
 
 /// Compute the Gini Coefficient on a stream of data.
@@ -186,6 +184,9 @@ where
 /// Kurtosis measures the "tailedness" of a distribution. Excess kurtosis is kurtosis - 3,
 /// where 0 indicates a normal distribution, positive values indicate heavy tails, and
 /// negative values indicate light tails.
+///
+/// `precalc_variance`, if given, must be the **population** variance
+/// (`Σ(x - mean)² / n`), not the sample variance.
 ///
 /// (This has time complexity `O(n log n)` and space complexity `O(n)`.)
 #[inline]
@@ -894,8 +895,8 @@ where
 
 // This implementation follows Method 1 from https://en.wikipedia.org/wiki/Quartile#Method_1:
 // Q1/Q3 are the medians of the lower/upper halves, excluding the median itself when n is odd.
-// A half of even size averages its middle pair (so Q1 of 1..8 is 2.5), but there is no
-// fractional-rank weighting as in Method 3 (1..5 gives Q1=1.5, not 1.75).
+// A half of even size averages its middle pair (so Q1 of 1..=8 is 2.5), but there is no
+// fractional-rank weighting as in Method 3 (1..=5 gives Q1=1.5, not 1.75).
 // Changing the method changes q1/q3, IQR, fences and skewness downstream.
 // It divides data into quarters based on the length n = 4k + r where r is remainder.
 // For each remainder case (0,1,2,3), it uses different formulas to compute Q1, Q2, Q3.
@@ -1123,12 +1124,8 @@ where
 {
     use std::cmp::Ordering;
 
-    // This approach to computing the mode works very nicely when the
-    // number of samples is large and is close to its cardinality.
-    // In other cases, a hashmap would be much better.
-    // But really, how can we know this when given an arbitrary stream?
-    // Might just switch to a hashmap to track frequencies. That would also
-    // be generally useful for discovering the cardinality of a sample.
+    // Run-length scan over sorted data. Low-cardinality streams are better
+    // served by `Frequencies`, which counts without sorting.
     let (mut mode, mut next) = (None, None);
     let (mut mode_count, mut next_count) = (0usize, 0usize);
     for x in it {
@@ -1678,6 +1675,9 @@ impl<T: PartialOrd + ToPrimitive + Send + Sync> Unsorted<T> {
     /// where 0 indicates a normal distribution, positive values indicate heavy tails, and
     /// negative values indicate light tails. This method sorts the data first and then computes kurtosis.
     /// Time complexity: O(n log n)
+    ///
+    /// `precalc_variance`, if given, must be the **population** variance
+    /// (`Σ(x - mean)² / n`), not the sample variance.
     #[inline]
     pub fn kurtosis(
         &mut self,
@@ -1832,52 +1832,19 @@ where
         return None;
     }
 
-    // Optimize: Check if percentiles are already sorted and unique
-    let unique_percentiles: Vec<u8> = if percentiles.len() <= 1 {
-        // Single or empty percentile - no need to sort/dedup
-        percentiles.to_vec()
-    } else {
-        // Check if already sorted and unique (common case)
-        let is_sorted_unique = percentiles.array_windows::<2>().all(|[a, b]| a < b);
-
-        if is_sorted_unique {
-            // Already sorted and unique, use directly without cloning
-            percentiles.to_vec()
-        } else {
-            // Need to sort and dedup - use fixed-size bool array (domain is 0..=100)
-            let mut seen = [false; 101];
-            let mut sorted_unique = Vec::with_capacity(percentiles.len().min(101));
-            for &p in percentiles {
-                if !seen[p as usize] {
-                    seen[p as usize] = true;
-                    sorted_unique.push(p);
-                }
-            }
-            sorted_unique.sort_unstable();
-            sorted_unique
-        }
-    };
-
-    let mut results = Vec::with_capacity(unique_percentiles.len());
-
-    // SAFETY: All index calculations below are guaranteed to be in bounds
-    // because we've verified len > 0 and the rank calculation ensures
-    // the index is within bounds
-    unsafe {
-        for &p in &unique_percentiles {
-            // Calculate the ordinal rank using nearest-rank method
+    // Each rank is an O(1) index into sorted data, so results keep the
+    // requested order and duplicates — callers zip them with their labels.
+    let results = percentiles
+        .iter()
+        .map(|&p| {
+            // Nearest-rank method, n = ⌈(P/100) × N⌉
             // see https://en.wikipedia.org/wiki/Percentile#The_nearest-rank_method
-            // n = ⌈(P/100) × N⌉
             #[allow(clippy::cast_sign_loss)]
             let rank = ((f64::from(p) / 100.0) * len as f64).ceil() as usize;
-
-            // Convert to 0-based index
-            let idx = rank.saturating_sub(1);
-
-            // Get the value at that rank and extract the inner value
-            results.push(data.get_unchecked(idx).0.clone());
-        }
-    }
+            // p <= 100 bounds rank to len; saturating_sub maps rank 0 (p = 0) to the minimum.
+            data[rank.saturating_sub(1)].0.clone()
+        })
+        .collect();
 
     Some(results)
 }
@@ -1893,7 +1860,8 @@ impl<T: PartialOrd + Clone + Send> Unsorted<T> {
     ///
     /// # Returns
     /// * `None` if the data is empty or if any percentile is > 100
-    /// * `Some(Vec<T>)` containing percentile values in the same order as requested
+    /// * `Some(Vec<T>)` with one value per requested percentile, in the requested
+    ///   order (duplicates included)
     ///
     /// # Example
     /// ```
@@ -2273,7 +2241,7 @@ mod test {
 
         // Test with duplicate percentiles
         let result = float_data.custom_percentiles(&[50, 50, 50]).unwrap();
-        assert_eq!(result, vec![5.5]);
+        assert_eq!(result, vec![5.5, 5.5, 5.5]);
 
         // Test with extreme percentiles
         let result = float_data.custom_percentiles(&[0, 100]).unwrap();
@@ -2281,7 +2249,11 @@ mod test {
 
         // Test with unsorted percentiles
         let result = float_data.custom_percentiles(&[75, 25, 50]).unwrap();
-        assert_eq!(result, vec![3.3, 5.5, 7.7]); // results always sorted
+        assert_eq!(result, vec![7.7, 3.3, 5.5]); // requested order, not sorted
+
+        // Duplicates interleaved with distinct percentiles keep their slots
+        let result = float_data.custom_percentiles(&[90, 10, 90]).unwrap();
+        assert_eq!(result, vec![9.9, 1.1, 9.9]);
 
         // Test with single element
         let mut single = Unsorted::new();
