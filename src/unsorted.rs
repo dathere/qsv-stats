@@ -1839,8 +1839,10 @@ where
         .map(|&p| {
             // Nearest-rank method, n = ⌈(P/100) × N⌉
             // see https://en.wikipedia.org/wiki/Percentile#The_nearest-rank_method
-            #[allow(clippy::cast_sign_loss)]
-            let rank = ((f64::from(p) / 100.0) * len as f64).ceil() as usize;
+            // Integer math: in f64, 0.07 * 100.0 = 7.000000000000001, which
+            // ceil() rounds up to the wrong rank. u128 can't overflow (p <= 100).
+            #[allow(clippy::cast_possible_truncation)]
+            let rank = (u128::from(p) * len as u128).div_ceil(100) as usize;
             // p <= 100 bounds rank to len; saturating_sub maps rank 0 (p = 0) to the minimum.
             data[rank.saturating_sub(1)].0.clone()
         })
@@ -2254,6 +2256,18 @@ mod test {
         // Duplicates interleaved with distinct percentiles keep their slots
         let result = float_data.custom_percentiles(&[90, 10, 90]).unwrap();
         assert_eq!(result, vec![9.9, 1.1, 9.9]);
+
+        // p * n / 100 lands exactly on an integer where f64 rounds up
+        // (0.07 * 100.0 = 7.000000000000001): rank must not overshoot.
+        let mut hundred: Unsorted<i64> = (1..=100).collect();
+        let result = hundred.custom_percentiles(&[7, 14, 28, 55, 56]).unwrap();
+        assert_eq!(result, vec![7, 14, 28, 55, 56]);
+        for p in 0..=100u8 {
+            assert_eq!(
+                hundred.custom_percentiles(&[p]).unwrap(),
+                vec![i64::from(p).max(1)]
+            );
+        }
 
         // Test with single element
         let mut single = Unsorted::new();
