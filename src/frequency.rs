@@ -28,7 +28,6 @@ impl<T: Eq + Hash> PartialEq for Frequencies<T> {
     }
 }
 
-#[cfg(debug_assertions)]
 impl<T: std::fmt::Debug + Eq + Hash> std::fmt::Debug for Frequencies<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{:?}", self.data)
@@ -181,7 +180,8 @@ impl<T: Eq + Hash> Frequencies<T> {
         // peek() returns the worst entry currently in the top-N — replace it
         // only when a strictly better candidate comes in. Avoids a push+pop per
         // rejected element on high-cardinality inputs with small n.
-        let mut heap = BinaryHeap::with_capacity(n);
+        // Capped at len: callers may pass a huge n to mean "all".
+        let mut heap = BinaryHeap::with_capacity(n.min(self.data.len()));
 
         for (item, count) in &self.data {
             let candidate = (*count, std::cmp::Reverse(item));
@@ -211,7 +211,7 @@ impl<T: Eq + Hash> Frequencies<T> {
         use std::collections::BinaryHeap;
 
         // Max-heap of the n smallest elements seen so far. Mirror of top_n.
-        let mut heap = BinaryHeap::with_capacity(n);
+        let mut heap = BinaryHeap::with_capacity(n.min(self.data.len()));
 
         for (item, count) in &self.data {
             let candidate = (*count, item);
@@ -253,10 +253,16 @@ impl<T: Eq + Hash> Frequencies<T> {
         self.data.values().any(|&count| count == n)
     }
 
-    /// Add specialized method for single increment
+    /// Increment the count for `v` by `count`.
+    ///
+    /// A `count` of 0 is a no-op: it never inserts `v`, so a zero-count key
+    /// can't inflate the cardinality or surface as a 0-occurrence antimode.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn increment_by(&mut self, v: T, count: u64) {
+        if count == 0 {
+            return;
+        }
         match self.data.entry(v) {
             Entry::Vacant(entry) => {
                 entry.insert(count);
@@ -404,9 +410,13 @@ impl Frequencies<Vec<u8>> {
     }
 
     /// Increment by a count for a byte slice key, avoiding allocation when key exists.
+    /// A `count` of 0 is a no-op, as in [`Frequencies::increment_by`].
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn increment_by_borrowed(&mut self, v: &[u8], count: u64) {
+        if count == 0 {
+            return;
+        }
         *self.data.entry_ref(v).or_insert(0) += count;
     }
 
@@ -457,6 +467,9 @@ impl Frequencies<ByteKey> {
     #[allow(clippy::inline_always)]
     #[inline(always)]
     pub fn increment_by_borrowed(&mut self, v: &[u8], count: u64) {
+        if count == 0 {
+            return;
+        }
         *self.data.entry_ref(ByteKeyRef::new(v)).or_insert(0) += count;
     }
 
@@ -622,6 +635,47 @@ mod test {
         assert_eq!(bottom_2.len(), 2);
         assert_eq!(bottom_2[0], (&3, 1)); // Least frequent
         assert_eq!(bottom_2[1], (&2, 2)); // Second least frequent
+    }
+
+    #[test]
+    fn top_n_bottom_n_huge_n_returns_all() {
+        let mut freq = Frequencies::new();
+        freq.extend(vec![1, 1, 1, 2, 2, 3]);
+        // usize::MAX used to overflow BinaryHeap::with_capacity and panic
+        assert_eq!(freq.top_n(usize::MAX), vec![(&1, 3), (&2, 2), (&3, 1)]);
+        assert_eq!(freq.bottom_n(usize::MAX), vec![(&3, 1), (&2, 2), (&1, 3)]);
+        assert!(Frequencies::<i32>::new().top_n(usize::MAX).is_empty());
+    }
+
+    #[test]
+    fn increment_by_zero_is_noop() {
+        let mut f = Frequencies::new();
+        f.increment_by(1, 0);
+        assert!(f.is_empty());
+        f.increment_by(1, 2);
+        f.increment_by(2, 5);
+        f.increment_by(3, 0); // must not become a 0-occurrence antimode
+        f.increment_by(1, 0); // existing key: count unchanged
+        assert_eq!(f.cardinality(), 2);
+        assert_eq!(f.count(&1), 2);
+        let ((modes, _, mode_occ), (antimodes, _, anti_occ)) = f.modes_antimodes();
+        assert_eq!((modes, mode_occ), (vec![2], 5));
+        assert_eq!((antimodes, anti_occ), (vec![1], 2));
+
+        let mut fv = Frequencies::<Vec<u8>>::new();
+        fv.increment_by_borrowed(b"x", 0);
+        assert!(fv.is_empty());
+        let mut fk = Frequencies::<ByteKey>::new();
+        fk.increment_by_borrowed(b"x", 0);
+        assert!(fk.is_empty());
+    }
+
+    #[test]
+    fn debug_impl_available() {
+        // Debug used to exist only under debug_assertions, so this failed to
+        // compile with --release.
+        let f = Frequencies::from_iter(vec![7]);
+        assert_eq!(format!("{f:?}"), "{7: 1}");
     }
 
     // top_n/bottom_n must select the SAME set and order as
