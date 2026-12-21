@@ -498,8 +498,11 @@ impl Frequencies<ByteKey> {
 impl<T: Eq + Hash> Commute for Frequencies<T> {
     #[inline]
     fn merge(&mut self, mut v: Frequencies<T>) {
-        // Counts add commutatively, so walk whichever table is smaller.
-        if self.data.len() < v.data.len() {
+        // Counts add commutatively, so walk whichever table is smaller — unless
+        // self already has room for both (e.g. built via with_capacity), where
+        // swapping would discard that preallocation and force regrowth later.
+        // Which of two Eq-equal keys survives is unspecified either way.
+        if self.data.len() < v.data.len() && self.data.capacity() < self.data.len() + v.data.len() {
             std::mem::swap(&mut self.data, &mut v.data);
         }
         // Reserve additional capacity to avoid reallocations
@@ -672,6 +675,40 @@ mod test {
         let mut fk = Frequencies::<ByteKey>::new();
         fk.increment_by_borrowed(b"x", 0);
         assert!(fk.is_empty());
+    }
+
+    #[test]
+    fn merge_into_smaller_self() {
+        // small self (swap path), overlapping and distinct keys
+        let mut small = Frequencies::from_iter(vec![1, 1, 2, 9]);
+        let big = Frequencies::from_iter((0..1000).chain([1, 2, 2]));
+        small.merge(big);
+        assert_eq!(small.cardinality(), 1000);
+        assert_eq!(small.count(&1), 2 + 1 + 1);
+        assert_eq!(small.count(&2), 1 + 1 + 2);
+        assert_eq!(small.count(&9), 1 + 1);
+        assert_eq!(small.count(&500), 1);
+        assert_eq!(small.total_count(), 4 + 1003);
+
+        // merging is order-independent
+        let a = Frequencies::from_iter(vec![1, 1, 2, 9]);
+        let b = Frequencies::from_iter((0..1000).chain([1, 2, 2]));
+        let (mut ab, mut ba) = (a.clone(), b.clone());
+        ab.merge(b);
+        ba.merge(a);
+        assert!(ab == ba);
+    }
+
+    #[test]
+    fn merge_keeps_preallocated_self() {
+        let mut total: Frequencies<u32> = Frequencies::with_capacity(100_000);
+        let cap = total.data.capacity();
+        for chunk in 0..10u32 {
+            total.merge(Frequencies::from_iter(chunk * 1000..(chunk + 1) * 1000));
+        }
+        assert_eq!(total.cardinality(), 10_000);
+        // no swap: the reserved table is the one that was filled
+        assert_eq!(total.data.capacity(), cap);
     }
 
     #[test]
