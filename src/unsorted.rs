@@ -1146,8 +1146,9 @@ where
                 next_count = 0;
             }
             Ordering::Equal => {
+                // Keep mode_count: a later run must BEAT the tied count to
+                // become the mode, not just beat zero.
                 mode = None;
-                mode_count = 0;
             }
             Ordering::Less => {}
         }
@@ -2085,6 +2086,11 @@ mod test {
         assert_eq!(mode(vec![3usize, 3, 3, 4].into_iter()), Some(3));
         assert_eq!(mode(vec![4usize, 3, 3, 3].into_iter()), Some(3));
         assert_eq!(mode(vec![1usize, 1, 2, 3, 3].into_iter()), None);
+        // A shorter run after a tie must not become the mode
+        assert_eq!(mode(vec![1usize, 1, 1, 2, 2, 2, 3, 3].into_iter()), None);
+        assert_eq!(mode(vec![1usize, 1, 1, 2, 2, 2, 3].into_iter()), None);
+        // ...but a longer run after a tie still wins
+        assert_eq!(mode(vec![1usize, 1, 2, 2, 3, 3, 3].into_iter()), Some(3));
     }
 
     #[test]
